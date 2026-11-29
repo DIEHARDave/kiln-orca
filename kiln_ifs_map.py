@@ -363,8 +363,16 @@ def process(path, cfg, ctx=None, query=None, afc_query=None):
             afc = afc_query(url, timeout)
         if afc is None:
             slots, present = query(url, timeout)
-    except (OSError, urllib.error.URLError, ValueError, KeyError,
-            LookupError) as e:
+    except Exception as e:
+        if "permission" in str(e).lower():
+            # OrcaSlicer blocks a request that needs a new network
+            # permission even when it is granted in the prompt; the next
+            # export gets through. Stop, so no unmapped file goes out.
+            return False, ("OrcaSlicer asked for network access to the "
+                           f"printer ({e}). Allow it, then export again")
+        if not isinstance(e, (OSError, urllib.error.URLError, ValueError,
+                              KeyError, LookupError)):
+            raise
         msg = f"printer {url} not reachable or not Kiln OS ({e})"
         if cfg.get("if_offline") == "error":
             return False, msg
