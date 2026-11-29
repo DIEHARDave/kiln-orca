@@ -338,6 +338,16 @@ check("extras: no macros -> nothing offered",
       k.query_extras("http://p", 1, extras_get({}))
       == {"mesh": None, "timelapse": None})
 
+# one network grant for the whole printer: OrcaSlicer's audit hook sees
+# the bare scheme://host first
+audited = []
+sys.addaudithook(lambda ev, args: audited.append(args[0])
+                 if ev == "urllib.Request" else None)
+run(GCODE, {"printer_url": "http://p:7125/"})
+k.request_host_access("http://[fe80::1]:80/x")
+check("host grant asked for scheme://host only",
+      audited[:2] == ["http://p", "http://[fe80::1]"], audited)
+
 # gcode_details: thumbnail, time, grams
 png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
 det = k.gcode_details([

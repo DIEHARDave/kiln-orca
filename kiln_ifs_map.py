@@ -53,6 +53,7 @@ import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -286,6 +287,18 @@ def query_afc(url, timeout, get=get_json):
                 and isinstance(ln.get("lane"), int):
             lanes["ifs"][name] = ln["lane"]
     return lanes
+
+
+def request_host_access(url):
+    """Ask OrcaSlicer once for the printer as a whole. A grant for a bare
+    scheme://host covers every path on that host; a grant for a URL with
+    a path covers only that URL, so each new query would prompt again.
+    Outside OrcaSlicer (no audit hook) this does nothing."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    sys.audit("urllib.Request", f"{parts.scheme}://{host}", None, {}, "GET")
 
 
 def printer_url(cfg, ctx):
@@ -836,6 +849,7 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                     "enabled": extras["timelapse"]}
             state["options"] = options
     try:
+        request_host_access(url)
         read_printer()
     except Exception as e:
         if "permission" in str(e).lower():

@@ -125,7 +125,10 @@ refuses; turn that plugin off for a Kiln printer so only one of them maps.
    the post-processing scripts, add *Kiln IFS Tool Map* to **Slicing
    Pipeline Plugin** (`slicing_pipeline_plugin`).
 4. On the first export, OrcaSlicer asks whether the plugin may connect to the
-   printer. Answer Yes; OrcaSlicer remembers it.
+   printer (`http://<printer-ip>`, the whole printer, so it asks only once).
+   Answer Yes, then export again: OrcaSlicer blocks that first request even
+   when you allow it, and the plugin stops the export rather than send an
+   unmapped file.
 
 ## Settings
 
