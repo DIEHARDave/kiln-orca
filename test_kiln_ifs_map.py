@@ -40,7 +40,8 @@ SLOTS = {1: ("PETG", (250, 250, 250)), 2: ("PLA", (0, 255, 0)),
 PRESENT = {1, 3, 4}
 
 
-def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None):
+def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
+        review=None):
     def q(url, timeout):
         if fail:
             raise fail
@@ -53,7 +54,7 @@ def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None):
     fd, p = tempfile.mkstemp(suffix=".gcode")
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa)
+    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -208,6 +209,144 @@ ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "never"}, afc=a
 check("use_afc never: IFS slots", ok and "SET_MAP" not in out
       and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
 
+
+# review window: the job it gets, and what each answer does
+seen = {}
+
+
+def answer(action, sel=None):
+    def review(job, refresh):
+        seen["job"], seen["refresh"] = job, refresh
+        return action, sel
+    return review
+
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane4", "2": "lane1"}))
+job = seen["job"]
+check("review: job has tools, lanes, auto picks",
+      [f["tool"] for f in job["filaments"]] == [0, 2]
+      and [l["id"] for l in job["lanes"]] == list(LANES)
+      and job["picks"] == {"0": "lane5", "2": "lane1"}
+      and job["source"] == "AFC lanes" and job["multi"]
+      and not next(l for l in job["lanes"] if l["id"] == "lane2")["loaded"]
+      and job["known"] == ["T0", "T1", "T2", "T3"], job)
+check("review: fit = material rank + colour far",
+      job["fit"]["0"]["lane4"] == [0, True] and job["fit"]["0"]["lane1"][0] == 3
+      and job["fit"]["0"]["lane5"] == [0, False], job["fit"])
+check("review: apply writes the hand picks",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out
+      and "(picked by hand)" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("review: refresh re-reads the printer",
+      seen["refresh"]()["picks"] == {"0": "lane5", "2": "lane1"})
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("skip"))
+check("review: skip leaves the file unchanged", ok and k.MARK not in out, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("cancel", "closed"))
+check("review: cancel stops the export", not ok and msg == "closed"
+      and k.MARK not in out, msg)
+# a material on no lane: no automatic map, but the user may pick one
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc,
+                   review=answer("apply", {"0": "lane3", "2": "lane1"}))
+check("review: hand-picked material mismatch is allowed",
+      ok and "SET_MAP LANE=lane3 MAP=T0" in out and "(material differs)" in out,
+      msg + "\n" + out)
+check("review: no auto pick for a material on no lane -> closest shown",
+      seen["job"]["picks"]["2"] is not None, seen["job"]["picks"])
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single,
+                   review=answer("apply", {"0": "lane4", "2": "lane4"}))
+check("review: shared lane without multiple mapping still stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=answer("apply", {"0": "4", "2": "1"}))
+check("review: IFS slots picked by hand",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=4" in out and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out
+      and seen["job"]["source"] == "IFS slots" and seen["job"]["known"] is None
+      and [l["label"] for l in seen["job"]["lanes"]][0] == "Slot 1", msg + "\n" + out)
+
+# gcode_details: thumbnail, time, grams
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+det = k.gcode_details([
+    "; thumbnail begin 2x2 80\n", "; " + png + "\n", "; thumbnail end\n",
+    "; thumbnail begin 4x4 80\n", "; " + png + "XX\n", "; thumbnail end\n",
+    "; estimated printing time (normal mode) = 16m 40s\n",
+    "; filament used [g] = 1.5, 0.00, 3.8\n",
+    "; total filament used [g] = 5.3\n"])
+check("details: largest thumbnail, time, grams",
+      det["thumbnail"].endswith(png + "XX") and det["time"] == "16m 40s"
+      and det["total"] == 5.3 and det["grams"][2] == 3.8, det)
+
+# review_dialog with a stand-in for OrcaSlicer's window API
+import threading as _th  # noqa: E402
+
+
+class FakeWin:
+    def __init__(self, on_message, on_close, script):
+        self.on_message, self.on_close = on_message, on_close
+        self.posts, self.open, self.script = [], True, list(script)
+        _th.Thread(target=self.drive, daemon=True).start()
+
+    def drive(self):
+        import time as _t
+        for m in self.script:
+            _t.sleep(0.05)
+            if m == "close":
+                self.open = False
+                self.on_close()
+            else:
+                self.on_message(m)
+
+    def post(self, m):
+        self.posts.append(m)
+
+    def is_open(self):
+        return self.open
+
+    def close(self):
+        self.open = False
+
+
+class FakeUI:
+    WINDOW_MODAL = 1
+
+    def __init__(self, script):
+        self.script, self.win = script, None
+
+    def create_window(self, html, title, width, height, style, on_message,
+                      on_close):
+        assert "window.orca.postMessage" in html
+        self.win = FakeWin(on_message, on_close, self.script)
+        return self.win
+
+
+job0 = {"filaments": [{"tool": 0}], "picks": {"0": "lane1"}}
+ui = FakeUI([{"action": "ready"}, {"action": "heartbeat"},
+             {"action": "refresh"},
+             {"action": "apply", "selection": {"0": "lane3"}}])
+res = k.review_dialog(ui, job0, lambda: dict(job0, picks={"0": "lane9"}))
+check("dialog: ready -> job, refresh -> new job, apply -> selection",
+      res == ("apply", {"0": "lane3"}) and ui.win.posts[0]["job"] is job0
+      and ui.win.posts[1]["job"]["picks"] == {"0": "lane9"}
+      and not ui.win.open, (res, ui.win.posts))
+ui = FakeUI([{"action": "ready"}, "close"])
+check("dialog: closing the window cancels",
+      k.review_dialog(ui, job0, None)[0] == "cancel")
+ui = FakeUI([{"action": "ready"}, {"action": "refresh"}, {"action": "skip"}])
+
+
+def broken():
+    raise OSError("timed out")
+
+
+res = k.review_dialog(ui, job0, broken)
+check("dialog: refresh error shown, skip works",
+      res == ("skip", None) and ui.win.posts[1]["kind"] == "error", ui.win.posts)
+ui = FakeUI([])
+check("dialog: a window that never answers is given up",
+      k.review_dialog(ui, job0, None, stall=0.3)[0] == "cancel")
+
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)
 import types  # noqa: E402
@@ -251,6 +390,18 @@ with open(p, "w") as f:
     f.write(GCODE.replace("PETG", "ASA"))
 r3 = cap.execute(ctx)
 check("orca: mismatch -> RecoverableError", r3.status == "RecoverableError", r3.message)
+# review on: the window comes from orca.host.ui
+with open(p, "w") as f:
+    f.write(GCODE)
+orca.host = types.SimpleNamespace(ui=FakeUI(
+    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"}}]))
+cap.get_config = lambda: '{"printer_url": "http://p", "review": "on"}'
+ctx.cancelled = lambda: False
+ctx.output_name = "Tetris.gcode"
+r4 = cap.execute(ctx)
+check("orca: review on opens the window and writes its picks",
+      r4.status == "Success" and "IFS_MAP_TOOL TOOL=0 SLOT=4" in open(p).read()
+      and orca.host.ui.win.posts[0]["job"]["title"] == "Tetris", r4.message)
 os.unlink(p)
 del sys.modules["orca"]
 kp.query_printer, kp.query_afc = real_query, real_afc

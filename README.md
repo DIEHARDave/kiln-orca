@@ -72,6 +72,25 @@ the export stops and says so. AFC keeps the map after the print (Kiln puts
 the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). Set
 `use_afc` to `never` to map to the IFS slots as on a printer without AFC.
 
+### Review window
+
+With `review` set to `on`, the export or upload stops on a window before the
+file is written: the print's thumbnail, time and weight, and one row per
+tool with the lane (or slot) the plugin picked. A note under a row says when
+the lane is only the same family, its colour differs, or its material
+differs. Change any lane in its list; empty lanes can't be picked.
+
+- **Apply** writes the map with your picks. A material you picked by hand
+  is not refused; the comment line says "picked by hand".
+- **Skip mapping** sends the file without a map.
+- **Cancel** (or closing the window) stops the export.
+- **Refresh** reads the printer again.
+
+The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
+older one the plugin maps without asking. It works with AFC's multiple tool
+mapping and with tools above T3, which the separate "AFC tool remap" plugin
+refuses; turn that plugin off for a Kiln printer so only one of them maps.
+
 ## Requirements
 
 - OrcaSlicer with the plugin system: nightly builds or a release after 2.4.2.
@@ -99,6 +118,7 @@ the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). Set
 | `on_mismatch` | `"error"` | `error`: stop the export when a tool's material is in no slot (or no slot has filament). `keep`: leave that tool on its default slot and map the rest. |
 | `if_offline` | `"skip"` | `skip`: printer unreachable, file left unchanged. `error`: stop the export. |
 | `timeout` | `3` | Seconds to wait for the printer. |
+| `review` | `"off"` | `on`: show the [review window](#review-window) before the file is written, to check or change each tool's lane. `off`: map without asking. |
 | `use_afc` | `"auto"` | `auto`: map to AFC's lanes when the printer runs AFC (see [Printers with AFC](#printers-with-afc)). `never`: always map to the IFS slots. |
 
 ## Related: filament sync

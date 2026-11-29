@@ -44,11 +44,17 @@ Config (Plugins > Kiln IFS Tool Map > Config):
   timeout       seconds for the printer query (3)
   use_afc       "auto": map to AFC lanes when the printer runs AFC;
                 "never": always map to the IFS slots
+  review        "on": show a window with the picks before the file is
+                written, to change a lane by hand; "off": map silently
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
 import json
+import os
+import queue
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +73,7 @@ DEFAULTS = {
     "if_offline": "skip",
     "timeout": 3,
     "use_afc": "auto",
+    "review": "off",
 }
 # OrcaSlicer filament_type -> IFS family (Kiln OS slot types: PLA, PLA-CF,
 # SILK, TPU, ABS, PETG, PETG-CF, or what the user typed)
@@ -298,25 +305,52 @@ def describe(ftype, col):
     return f"{ftype or '?'} {c}"
 
 
-def afc_lines(tools, filaments, afc, cfg):
-    """(G-code lines, problems, picks) mapping the tools to AFC lanes."""
+def manual_picks(tools, filaments, slots, chosen):
+    """tool -> (slot, rank, distance) for slots picked by hand."""
+    picks = {}
+    for t in tools:
+        if t in chosen:
+            s = chosen[t]
+            stype, scol = slots.get(s, ("", None))
+            ftype, fcol = filaments.get(t, ("", None))
+            picks[t] = (s, material_rank(ftype, stype),
+                        color_distance(fcol, scol))
+    return picks
+
+
+def pick_note(rank, d, by_hand, unset="lane material not set"):
+    note = "" if rank == 0 else {1: " (same family)", 2: f" ({unset})",
+                                 3: " (material differs)"}[rank]
+    if d is not None and d > COLOR_FAR:
+        note += " (colour differs)"
+    return note + (" (picked by hand)" if by_hand else "")
+
+
+def afc_lines(tools, filaments, afc, cfg, chosen=None):
+    """(G-code lines, problems, picks) mapping the tools to AFC lanes.
+    chosen: tool -> lane picked by hand (the review window); a material
+    mismatch there is the user's call, not a problem."""
     names = afc["lanes"]
     current = {m: n for n in names for m in afc["maps"].get(n, [])}
 
     def home(t, lane):
         return current.get(f"T{t}") == lane
-    picks = choose(tools, filaments, afc["slots"], afc["present"],
-                   ids=names, home=home)
+    if chosen is None:
+        picks = choose(tools, filaments, afc["slots"], afc["present"],
+                       ids=names, home=home)
+    else:
+        picks = manual_picks(tools, filaments, afc["slots"], chosen)
     out, problems, taken = [], [], {}
     for t in tools:
         want = describe(*filaments[t])
         tcmd = f"T{t}"
         if t not in picks:
-            problems.append(f"{tcmd} ({want}): no lane has filament")
+            problems.append(f"{tcmd} ({want}): no lane has filament"
+                            if chosen is None else f"{tcmd}: no lane picked")
             continue
         lane, rank, d = picks[t]
         have = describe(*afc["slots"].get(lane, ("", None)))
-        if rank == 3:
+        if rank == 3 and chosen is None:
             problems.append(f"{tcmd} ({want}): no lane has this material "
                             f"(closest {lane}: {have})")
             if cfg.get("on_mismatch") != "error":
@@ -333,10 +367,7 @@ def afc_lines(tools, filaments, afc, cfg):
                             "needs [AFC] enable_multiple_mapping: True")
             continue
         taken.setdefault(lane, t)
-        note = "" if rank == 0 else (" (same family)" if rank == 1
-                                     else " (lane material not set)")
-        if d is not None and d > COLOR_FAR:
-            note += " (colour differs)"
+        note = pick_note(rank, d, chosen is not None)
         out.append(f"{MARK}: {tcmd} {want} -> {lane} {have}{note}\n")
         # Kiln's tool map first: KILN_AFC replays a change of it into AFC,
         # so both have to agree (an IFS_MAP_TOOL line also keeps Kiln's
@@ -347,12 +378,311 @@ def afc_lines(tools, filaments, afc, cfg):
             out.append(f"SET_MAP LANE={lane} MAP={tcmd}\n")
         else:
             out.append(f"AFC_ADD_MAPPING LANE={lane} MAPPING={tcmd}\n")
-    picks = {t: p for t, p in picks.items() if p[1] != 3}
+    picks = {t: p for t, p in picks.items()
+             if p[1] != 3 or chosen is not None}
     return out, problems, picks
 
 
-def process(path, cfg, ctx=None, query=None, afc_query=None):
-    """Edit the G-code at path. Returns (ok, message)."""
+def ifs_lines(tools, filaments, slots, present, cfg, chosen=None):
+    """(G-code lines, problems, picks) mapping T0-T3 to the IFS slots."""
+    if chosen is None:
+        picks = choose(tools, filaments, slots, present)
+    else:
+        picks = manual_picks(tools, filaments, slots, chosen)
+    out, problems = [], []
+    for t in tools:
+        want = describe(*filaments[t])
+        if t not in picks:
+            problems.append(f"T{t} ({want}): no slot has filament"
+                            if chosen is None else f"T{t}: no slot picked")
+            continue
+        s, rank, d = picks[t]
+        have = describe(*slots.get(s, ("", None)))
+        if rank == 3 and chosen is None:
+            problems.append(f"T{t} ({want}): no slot has this material "
+                            f"(closest slot {s}: {have})")
+            if cfg.get("on_mismatch") != "error":
+                out.append(f"{MARK}: T{t} {want}: no matching slot, "
+                           f"left on slot {t + 1}\n")
+            continue
+        note = pick_note(rank, d, chosen is not None, "slot type not set")
+        out.append(f"{MARK}: T{t} {want} -> slot {s} {have}{note}\n")
+        out.append(f"IFS_MAP_TOOL TOOL={t} SLOT={s}\n")
+    picks = {t: p for t, p in picks.items()
+             if p[1] != 3 or chosen is not None}
+    return out, problems, picks
+
+
+# --- review window --------------------------------------------------------
+
+def gcode_details(lines):
+    """Facts for the review window: thumbnail (largest PNG, as a data URL),
+    print time, total grams, grams per tool."""
+    stats, thumb, area, buf, size, w, h = {}, None, 0, None, 0, 0, 0
+    keys = ("estimated printing time (normal mode)",
+            "total filament used [g]")
+    for line in lines:
+        m = re.match(r"^;\s*([^=]+?)\s*=\s*(.*?)\s*$", line)
+        if m and m.group(1) in keys:
+            stats[m.group(1)] = m.group(2)
+        b = re.match(r"^;\s*thumbnail begin (\d+)x(\d+)", line)
+        if b:
+            w, h = int(b.group(1)), int(b.group(2))
+            buf = [] if 0 < w <= 1024 and 0 < h <= 1024 else None
+            size = 0
+        elif buf is not None:
+            if re.match(r"^;\s*thumbnail end", line):
+                data = "".join(buf)
+                if w * h > area and data.startswith("iVBORw0KGgo"):
+                    thumb, area = "data:image/png;base64," + data, w * h
+                buf = None
+            else:
+                size += len(line)
+                if size < 600000:
+                    buf.append(line[1:].strip())
+                else:
+                    buf = None
+    grams = []
+    for v in config_list(lines, "filament used [g]"):
+        try:
+            grams.append(float(v))
+        except ValueError:
+            grams.append(None)
+    try:
+        total = float(stats.get("total filament used [g]", ""))
+    except ValueError:
+        total = sum(g for g in grams if g) or None
+    return {"thumbnail": thumb, "grams": grams, "total": total,
+            "time": stats.get("estimated printing time (normal mode)")}
+
+
+def hexcol(col):
+    return "#%02X%02X%02X" % col if col else ""
+
+
+def review_job(title, tools, filaments, details, state):
+    """What the review window shows: the file's tools, the printer's lanes
+    (or IFS slots), the automatic pick per tool and how well each lane
+    fits each tool."""
+    afc = state.get("afc")
+    if afc is not None:
+        ids, slots, present = afc["lanes"], afc["slots"], afc["present"]
+        current = {m: n for n in ids for m in afc["maps"].get(n, [])}
+        auto = choose(tools, filaments, slots, present, ids=ids,
+                      home=lambda t, s: current.get(f"T{t}") == s)
+        label = str
+    else:
+        ids, slots, present = SLOTS, state["slots"], state["present"]
+        current = {}
+        auto = choose(tools, filaments, slots, present)
+        label = "Slot {}".format
+    grams = details["grams"]
+    job = {
+        "title": title, "thumbnail": details["thumbnail"],
+        "time": details["time"], "total": details["total"],
+        "source": "AFC lanes" if afc is not None else "IFS slots",
+        "multi": bool(afc["multi"]) if afc is not None else False,
+        "known": sorted(current) if afc is not None else None,
+        "filaments": [], "lanes": [], "fit": {}, "picks": {},
+    }
+    for s in ids:
+        stype, scol = slots.get(s, ("", None))
+        job["lanes"].append({
+            "id": str(s), "label": label(s), "material": stype,
+            "color": hexcol(scol),
+            "loaded": present is None or s in present})
+    for t in tools:
+        ftype, fcol = filaments[t]
+        job["filaments"].append({
+            "tool": t, "material": ftype, "color": hexcol(fcol),
+            "grams": grams[t] if t < len(grams) else None})
+        job["fit"][str(t)] = {}
+        for s in ids:
+            stype, scol = slots.get(s, ("", None))
+            d = color_distance(fcol, scol)
+            job["fit"][str(t)][str(s)] = [material_rank(ftype, stype),
+                                          d is not None and d > COLOR_FAR]
+        job["picks"][str(t)] = str(auto[t][0]) if t in auto else None
+    return job
+
+
+REVIEW_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#f6f7f8;--card:#fff;--fg:#1d2125;--dim:#5f6b76;--line:#d9dee3;
+--accent:#009688;--warn:#b26a00;--bad:#c62828;--btn:#e9edf0}
+@media (prefers-color-scheme:dark){:root{--bg:#232629;--card:#2d3135;
+--fg:#e8eaed;--dim:#9aa4ad;--line:#41474d;--accent:#26a69a;--warn:#ffb74d;
+--bad:#ef5350;--btn:#393e43}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:14px/1.4 system-ui,"Segoe UI",sans-serif;display:flex;
+flex-direction:column;height:100vh}
+header{display:flex;gap:14px;align-items:center;padding:16px 18px 8px}
+header img{width:96px;height:96px;object-fit:contain;border-radius:8px;
+background:var(--card);border:1px solid var(--line)}
+h1{font-size:17px;margin:0 0 4px;word-break:break-word}
+.facts{color:var(--dim);font-size:13px}
+main{flex:1;overflow:auto;padding:4px 18px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);
+gap:10px;align-items:center;background:var(--card);border:1px solid
+var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}
+.tool{display:flex;gap:10px;align-items:center;min-width:0}
+.sw{width:22px;height:22px;border-radius:50%;flex:none;border:1px solid
+var(--line);background:repeating-linear-gradient(45deg,var(--line) 0 3px,
+transparent 3px 6px)}
+.t{font-weight:600}.sub{color:var(--dim);font-size:12px}
+.pick{display:flex;gap:8px;align-items:center;min-width:0}
+select{flex:1;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid
+var(--line);background:var(--bg);color:var(--fg);font:inherit}
+.note{grid-column:1/-1;font-size:12px;color:var(--warn)}
+.note.bad{color:var(--bad)}.note:empty{display:none}
+footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
+#status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
+white-space:pre-line}#status.bad{color:var(--bad)}
+.buttons{display:flex;gap:8px;flex-wrap:wrap}
+button{padding:8px 14px;border-radius:6px;border:1px solid var(--line);
+background:var(--btn);color:var(--fg);font:inherit;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);
+color:#fff;margin-left:auto}button:disabled{opacity:.5;cursor:default}
+</style></head><body>
+<header><img id="thumb" alt="" hidden><div><h1 id="title"></h1>
+<div class="facts" id="facts"></div></div></header>
+<main id="rows"></main>
+<footer><div id="status">Reading the printer...</div><div class="buttons">
+<button id="cancel">Cancel</button><button id="refresh">Refresh</button>
+<button id="skip" title="Send the file without a tool map">Skip mapping
+</button><button id="apply" class="primary" disabled>Apply</button></div>
+</footer>
+<script>
+let job=null,sel={},busy=true;
+const $=id=>document.getElementById(id);
+function post(m){window.orca.postMessage(m);}
+function el(tag,cls,text){const e=document.createElement(tag);
+if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
+function sw(c){const e=el('span','sw');if(c)e.style.background=c;return e;}
+function lane(id){return job.lanes.find(l=>l.id===id);}
+function laneText(l){return l.label+' · '+(l.material||'type not set')+
+(l.color?' '+l.color:'')+(l.loaded?'':' · empty');}
+function render(){
+ if(!job)return;
+ $('title').textContent=job.title;
+ const f=[];if(job.time)f.push(job.time);
+ if(job.total!=null)f.push(job.total.toFixed(1)+' g');
+ f.push(job.filaments.length+' tool'+(job.filaments.length>1?'s':'')+
+ ' → '+job.source);$('facts').textContent=f.join(' · ');
+ if(job.thumbnail){$('thumb').src=job.thumbnail;$('thumb').hidden=false;}
+ const rows=$('rows');rows.replaceChildren();
+ const count={};for(const t in sel)if(sel[t])count[sel[t]]=(count[sel[t]]||0)+1;
+ let ok=true;
+ for(const f of job.filaments){
+  const t=String(f.tool),row=el('div','row'),tool=el('div','tool');
+  const info=el('div');info.append(el('div','t','T'+f.tool),
+  el('div','sub',(f.material||'?')+(f.color?' '+f.color:'')+
+  (f.grams!=null?' · '+f.grams.toFixed(1)+' g':'')));
+  tool.append(sw(f.color),info);
+  const pick=el('div','pick'),s=el('select');
+  const none=el('option',null,'Choose...');none.value='';s.append(none);
+  for(const l of job.lanes){const o=el('option',null,laneText(l));o.value=l.id;
+   o.disabled=!l.loaded;s.append(o);}
+  s.value=sel[t]||'';s.disabled=busy;
+  s.onchange=()=>{sel[t]=s.value||null;render();};
+  const cur=sel[t]?lane(sel[t]):null;pick.append(sw(cur&&cur.color),s);
+  const note=el('div','note');
+  if(!cur){note.textContent='Pick a lane with filament';note.className='note bad';ok=false;}
+  else{const fit=job.fit[t][sel[t]]||[0,false],w=[];
+   if(job.known&&!job.multi&&!job.known.includes('T'+t)){w.push('AFC has no T'+
+    t+'; that needs enable_multiple_mapping');ok=false;note.className='note bad';}
+   if(count[sel[t]]>1&&(!job.known||!job.multi)){w.push(job.known?
+    'Two tools on one lane need enable_multiple_mapping':
+    'Shared slot: the later tool wins');if(job.known){ok=false;note.className='note bad';}}
+   if(fit[0]===3)w.push('Material differs: '+(f.material||'?')+' → '+cur.material);
+   else if(fit[0]===1)w.push('Same family: '+cur.material);
+   else if(fit[0]===2)w.push('Lane material not set');
+   if(fit[1])w.push('Colour differs');note.textContent=w.join(' · ');}
+  row.append(tool,pick,note);rows.append(row);}
+ $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
+ if(!busy)$('status').textContent=ok?'Check the lanes, then Apply.':
+ 'Fix the marked tools first.';
+}
+window.orca.onMessage(m=>{
+ if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);busy=false;
+  $('status').className='';render();}
+ else if(m.kind==='error'){busy=false;render();$('status').textContent=m.text;
+  $('status').className='bad';}
+});
+$('apply').onclick=()=>{busy=true;render();$('status').textContent='Writing the map...';
+ post({action:'apply',selection:sel});};
+$('skip').onclick=()=>{busy=true;render();post({action:'skip'});};
+$('cancel').onclick=()=>post({action:'cancel'});
+$('refresh').onclick=()=>{busy=true;render();$('status').textContent='Reading the printer...';
+ post({action:'refresh'});};
+post({action:'ready'});setInterval(()=>post({action:'heartbeat'}),1000);
+</script></body></html>
+"""
+
+
+def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.):
+    """Show the review window; returns ("apply", {tool: lane id}),
+    ("skip", None) or ("cancel", reason). Runs on the plugin's worker
+    thread: the window's callbacks only queue messages."""
+    messages = queue.Queue()
+    closed = threading.Event()
+    beat = [time.monotonic()]
+
+    def on_message(m):
+        if isinstance(m, dict) and m.get("action") in ("ready", "heartbeat"):
+            beat[0] = time.monotonic()
+            if m["action"] == "heartbeat":
+                return
+        messages.put(m)
+    win = ui.create_window(
+        html=REVIEW_HTML, title="Kiln tool map", width=600,
+        height=min(820, 300 + 80 * len(job["filaments"])),
+        style=ui.WINDOW_MODAL, on_message=on_message, on_close=closed.set)
+    try:
+        while True:
+            if closed.is_set() or not win.is_open():
+                return "cancel", "review window closed"
+            if cancelled():
+                return "cancel", "export cancelled"
+            if time.monotonic() - beat[0] > stall:
+                return "cancel", "the review window stopped responding"
+            try:
+                m = messages.get(timeout=0.15)
+            except queue.Empty:
+                continue
+            action = m.get("action") if isinstance(m, dict) else None
+            if action == "ready":
+                win.post({"kind": "job", "job": job})
+            elif action == "refresh":
+                try:
+                    job = refresh()
+                    win.post({"kind": "job", "job": job})
+                except Exception as e:
+                    win.post({"kind": "error",
+                              "text": f"Printer not read: {e}"})
+            elif action == "skip":
+                return "skip", None
+            elif action == "cancel":
+                return "cancel", "cancelled in the review window"
+            elif action == "apply":
+                sel = m.get("selection")
+                if isinstance(sel, dict):
+                    return "apply", sel
+    finally:
+        win.close()
+        # The window goes away later on the GUI thread; don't wait long.
+        end = time.monotonic() + 2
+        while win.is_open() and time.monotonic() < end:
+            time.sleep(0.05)
+
+
+def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
+    """Edit the G-code at path. Returns (ok, message).
+    review(job, refresh) -> ("apply", {tool: id}) | ("skip", None) |
+    ("cancel", reason): lets the user check or change the picks first."""
     query = query or query_printer
     afc_query = afc_query or query_afc
     with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -370,12 +700,19 @@ def process(path, cfg, ctx=None, query=None, afc_query=None):
         return (cfg.get("if_offline") != "error",
                 "no printer_url set (plugin config), file unchanged")
     timeout = float(cfg.get("timeout") or 3)
-    afc = None
-    try:
+    state = {}
+
+    def read_printer():
+        afc = None
         if cfg.get("use_afc", "auto") != "never":
             afc = afc_query(url, timeout)
         if afc is None:
             slots, present = query(url, timeout)
+            state.update(afc=None, slots=slots, present=present)
+        else:
+            state.update(afc=afc)
+    try:
+        read_printer()
     except Exception as e:
         if "permission" in str(e).lower():
             # OrcaSlicer blocks a request that needs a new network
@@ -390,55 +727,52 @@ def process(path, cfg, ctx=None, query=None, afc_query=None):
         if cfg.get("if_offline") == "error":
             return False, msg
         return True, msg + ", file unchanged"
+    if state["afc"] is None:
+        tools = [t for t in tools if t in TOOLS]
+        if not tools:
+            return True, "no tools T0-T3 used, file unchanged"
+    chosen = None
+    if review is not None:
+        details = gcode_details(lines)
+        title = os.path.basename(getattr(ctx, "output_name", "") or path)
+        title = re.sub(r"\.gcode$", "", title, flags=re.I)
+
+        def refresh():
+            read_printer()
+            return review_job(title, tools, filaments, details, state)
+        action, sel = review(review_job(title, tools, filaments, details,
+                                        state), refresh)
+        if action == "skip":
+            return True, "mapping skipped in the review window, file unchanged"
+        if action != "apply":
+            return False, sel or "cancelled in the review window"
+        conv = str if state["afc"] is not None else int
+        chosen = {int(t): conv(s) for t, s in sel.items() if s}
+    afc = state["afc"]
     if afc is not None:
-        out, problems, picks = afc_lines(tools, filaments, afc, cfg)
-        if problems and cfg.get("on_mismatch", "error") == "error":
-            return False, "AFC lanes don't match the file: " + "; ".join(problems)
-        block = ([f"{MARK} start (AFC lane map from {url})\n"] + out
-                 + [f"{MARK} end\n"])
-        at = 1 if lines and lines[0].startswith(";") else 0
-        lines[at:at] = block
-        with open(path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-        maps = ", ".join(f"T{t}->{picks[t][0]}" for t in tools
-                         if t in picks) or "no tool mapped"
-        return True, "AFC: " + maps + (("; " + "; ".join(problems))
-                                       if problems else "")
-    tools = [t for t in tools if t in TOOLS]
-    if not tools:
-        return True, "no tools T0-T3 used, file unchanged"
-    picks = choose(tools, filaments, slots, present)
-    out, problems = [], []
-    for t in tools:
-        want = describe(*filaments[t])
-        if t not in picks:
-            problems.append(f"T{t} ({want}): no slot has filament")
-            continue
-        s, rank, d = picks[t]
-        have = describe(*slots.get(s, ("", None)))
-        if rank == 3:
-            problems.append(f"T{t} ({want}): no slot has this material "
-                            f"(closest slot {s}: {have})")
-            if cfg.get("on_mismatch") != "error":
-                out.append(f"{MARK}: T{t} {want}: no matching slot, "
-                           f"left on slot {t + 1}\n")
-            continue
-        note = "" if rank == 0 else (" (same family)" if rank == 1
-                                     else " (slot type not set)")
-        if d is not None and d > COLOR_FAR:
-            note += " (colour differs)"
-        out.append(f"{MARK}: T{t} {want} -> slot {s} {have}{note}\n")
-        out.append(f"IFS_MAP_TOOL TOOL={t} SLOT={s}\n")
-    if problems and cfg.get("on_mismatch", "error") == "error":
-        return False, "IFS slots don't match the file: " + "; ".join(problems)
-    block = [f"{MARK} start (tool map from {url})\n"] + out + [f"{MARK} end\n"]
+        out, problems, picks = afc_lines(tools, filaments, afc, cfg, chosen)
+        label = "AFC lanes"
+        header = f"{MARK} start (AFC lane map from {url})\n"
+    else:
+        out, problems, picks = ifs_lines(tools, filaments, state["slots"],
+                                         state["present"], cfg, chosen)
+        label = "IFS slots"
+        header = f"{MARK} start (tool map from {url})\n"
+    if problems and (chosen is not None
+                     or cfg.get("on_mismatch", "error") == "error"):
+        return False, f"{label} don't match the file: " + "; ".join(problems)
+    block = [header] + out + [f"{MARK} end\n"]
     # Keep the first line first (some printers expect a header line)
     at = 1 if lines and lines[0].startswith(";") else 0
     lines[at:at] = block
     with open(path, "w", encoding="utf-8") as f:
         f.writelines(lines)
-    maps = ", ".join(f"T{t}->slot {picks[t][0]}" for t in tools
-                     if t in picks and picks[t][1] != 3) or "no tool mapped"
+    if afc is not None:
+        maps = "AFC: " + (", ".join(f"T{t}->{picks[t][0]}" for t in tools
+                                    if t in picks) or "no tool mapped")
+    else:
+        maps = ", ".join(f"T{t}->slot {picks[t][0]}" for t in tools
+                         if t in picks) or "no tool mapped"
     return True, maps + (("; " + "; ".join(problems)) if problems else "")
 
 
@@ -460,12 +794,32 @@ if orca is not None:
                 pass
             return cfg
 
+        def _review(self, cfg, ctx):
+            """The review window, when it is on and this OrcaSlicer has
+            plugin windows (orca.host.ui); None maps silently."""
+            if str(cfg.get("review", "off")).lower() not in (
+                    "on", "true", "yes", "1"):
+                return None
+            ui = getattr(getattr(orca, "host", None), "ui", None)
+            if ui is None or not hasattr(ui, "create_window"):
+                return None
+
+            def cancelled():
+                try:
+                    return bool(ctx.cancelled())
+                except Exception:
+                    return False
+            return lambda job, refresh: review_dialog(ui, job, refresh,
+                                                      cancelled)
+
         def execute(self, ctx):
             if ctx.step != orca.slicing.Step.psGCodePostProcess:
                 return orca.ExecutionResult.success()
             if not ctx.gcode_path:
                 return orca.ExecutionResult.success("no G-code file")
-            ok, msg = process(ctx.gcode_path, self._config(), ctx)
+            cfg = self._config()
+            ok, msg = process(ctx.gcode_path, cfg, ctx,
+                              review=self._review(cfg, ctx))
             if not ok:
                 return orca.ExecutionResult.failure(
                     orca.PluginResult.RecoverableError, "Kiln IFS: " + msg)
