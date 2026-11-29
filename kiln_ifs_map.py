@@ -3,9 +3,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Kiln IFS Tool Map"
-# description = "Kiln OS (Flashforge AD5X): sends each tool to the IFS slot that holds its filament, by material and colour."
+# description = "Kiln OS (Flashforge AD5X): sends each tool to the IFS slot (or AFC lane) that holds its filament, by material and colour."
 # author = "Kiln OS"
-# version = "0.1.0"
+# version = "0.2.0"
 # type = "slicing-pipeline"
 # ///
 """Kiln IFS Tool Map: an OrcaSlicer slicing-pipeline plugin for printers on
@@ -27,6 +27,13 @@ Nothing to install on the printer: Kiln OS has IFS_MAP_TOOL and the
 ifs_materials status already. The printer refuses a mapped slot without
 filament when the print starts.
 
+With AFC on the printer (the AFC object exists, e.g. the KILN_AFC
+plugin), the tools are matched against AFC's lanes instead (any unit, any
+number of lanes, AFC's material and colour), and each tool gets
+SET_MAP LANE=<lane> MAP=T<n> (AFC_ADD_MAPPING for a tool AFC doesn't have
+yet). For a lane of an IFS unit an IFS_MAP_TOOL line comes first, so
+Kiln's tool map, which KILN_AFC copies into AFC, agrees.
+
 Config (Plugins > Kiln IFS Tool Map > Config):
   printer_url   "http://<printer-ip>" (empty: the physical printer's host,
                 when OrcaSlicer passes it)
@@ -34,12 +41,15 @@ Config (Plugins > Kiln IFS Tool Map > Config):
                 no slot; "keep": leave that tool on its default slot
   if_offline    "skip": printer unreachable -> file unchanged; "error": stop
   timeout       seconds for the printer query (3)
+  use_afc       "auto": map to AFC lanes when the printer runs AFC;
+                "never": always map to the IFS slots
 
 This file may be distributed under the terms of the GNU GPLv3 license.
 """
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -55,6 +65,7 @@ DEFAULTS = {
     "on_mismatch": "error",
     "if_offline": "skip",
     "timeout": 3,
+    "use_afc": "auto",
 }
 # OrcaSlicer filament_type -> IFS family (Kiln OS slot types: PLA, PLA-CF,
 # SILK, TPU, ABS, PETG, PETG-CF, or what the user typed)
@@ -77,8 +88,9 @@ def config_list(lines, key):
     return [v.strip().strip('"') for v in found.split(sep)]
 
 
-def used_tools(lines):
-    """Tools the file uses: 'filament used' > 0, T<n> commands, TOOL=."""
+def used_tools(lines, tools=TOOLS):
+    """Tools the file uses: 'filament used' > 0, T<n> commands, TOOL=.
+    tools: the tool numbers kept (None: any)."""
     used = set()
     for key in ("filament used [mm]", "filament used [g]"):
         for i, v in enumerate(config_list(lines, key)):
@@ -87,8 +99,8 @@ def used_tools(lines):
                     used.add(i)
             except ValueError:
                 pass
-    tcmd = re.compile(r"^\s*T([0-9])\b")
-    tool = re.compile(r"^\s*(?:PRINT_START|START_PRINT)\b.*\bTOOL=([0-9])\b",
+    tcmd = re.compile(r"^\s*T([0-9]+)\b")
+    tool = re.compile(r"^\s*(?:PRINT_START|START_PRINT)\b.*\bTOOL=([0-9]+)\b",
                       re.I)
     for line in lines:
         if line.startswith(";"):
@@ -96,7 +108,7 @@ def used_tools(lines):
         m = tcmd.match(line) or tool.match(line)
         if m:
             used.add(int(m.group(1)))
-    return sorted(t for t in used if t in TOOLS)
+    return sorted(t for t in used if tools is None or t in tools)
 
 
 def strip_previous(lines):
@@ -153,24 +165,30 @@ def material_rank(want, have):
     return 3
 
 
-def choose(tools, filaments, slots, present):
+def choose(tools, filaments, slots, present, ids=SLOTS, home=None):
     """tool -> (slot, rank, distance) for each used tool.
 
     filaments: tool -> (type, (r,g,b) or None) from the file
     slots: slot -> (type, (r,g,b) or None) from the printer
     present: slots with filament (None: unknown, all count)
+    ids: the slots to try, in order (IFS slots 1-4, or AFC lane names)
+    home: home(t, s) is True for the slot tool t uses unmapped; it wins a
+          tie (default: T(n) -> slot n+1)
     """
+    if home is None:
+        def home(t, s):
+            return s == t + 1
     result = {}
     for t in tools:
         ftype, fcol = filaments.get(t, ("", None))
         best = None
-        for s in SLOTS:
+        for i, s in enumerate(ids):
             if present is not None and s not in present:
                 continue
             stype, scol = slots.get(s, ("", None))
             rank = material_rank(ftype, stype)
             d = color_distance(fcol, scol)
-            key = (rank, d if d is not None else 1000., s != t + 1, s)
+            key = (rank, d if d is not None else 1000., not home(t, s), i)
             if best is None or key < best[0]:
                 best = (key, s, rank, d)
         if best is not None:
@@ -199,6 +217,57 @@ def query_printer(url, timeout):
     return slots, present
 
 
+def get_json(url, timeout):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.load(r)["result"]
+
+
+def query_afc(url, timeout, get=get_json):
+    """The printer's AFC lanes, or None when AFC isn't running.
+
+    Returns {"lanes": [name, ...] in AFC's order,
+             "slots": name -> (type, (r,g,b) or None),
+             "present": set of lanes with filament,
+             "maps": name -> [T<n>, ...] (AFC's current tool map),
+             "ifs": name -> IFS slot, for lanes of an IFS unit (Kiln's
+                    tool map can follow those),
+             "multi": AFC allows several tools on one lane}
+    """
+    base = url.rstrip("/") + "/printer/objects/"
+    objects = get(base + "list", timeout).get("objects") or []
+    if "AFC" not in objects:
+        return None
+    afc = get(base + "query?AFC", timeout)["status"].get("AFC") or {}
+    names = list(afc.get("lanes") or [])
+    if not names:
+        return None
+    # A lane's object is "AFC_lane laneN" or "AFC_stepper laneN"
+    # (older AFC, or units with their own steppers).
+    want = {}
+    for obj in objects:
+        kind, _, name = obj.partition(" ")
+        if name in names and kind.startswith("AFC_"):
+            want.setdefault(name, obj)
+    q = "&".join(urllib.parse.quote(o) for o in want.values())
+    st = get(base + "query?" + q, timeout)["status"] if q else {}
+    lanes = {"lanes": names, "slots": {}, "present": set(), "maps": {},
+             "ifs": {}, "multi": bool(afc.get("multiple_tool_mapping"))}
+    for name in names:
+        ln = st.get(want.get(name, ""), {}) or {}
+        lanes["slots"][name] = (ln.get("material") or "",
+                                parse_color(ln.get("color")))
+        if ln.get("load") or ln.get("tool_loaded"):
+            lanes["present"].add(name)
+        maps = ln.get("map") or []
+        if isinstance(maps, str):
+            maps = [maps]
+        lanes["maps"][name] = [m.upper() for m in maps if m]
+        if str(ln.get("unit") or "").upper().startswith("IFS") \
+                and isinstance(ln.get("lane"), int):
+            lanes["ifs"][name] = ln["lane"]
+    return lanes
+
+
 def printer_url(cfg, ctx):
     url = (cfg.get("printer_url") or "").strip()
     if not url and ctx is not None:
@@ -216,12 +285,66 @@ def describe(ftype, col):
     return f"{ftype or '?'} {c}"
 
 
-def process(path, cfg, ctx=None, query=None):
+def afc_lines(tools, filaments, afc, cfg):
+    """(G-code lines, problems, picks) mapping the tools to AFC lanes."""
+    names = afc["lanes"]
+    current = {m: n for n in names for m in afc["maps"].get(n, [])}
+
+    def home(t, lane):
+        return current.get(f"T{t}") == lane
+    picks = choose(tools, filaments, afc["slots"], afc["present"],
+                   ids=names, home=home)
+    out, problems, taken = [], [], {}
+    for t in tools:
+        want = describe(*filaments[t])
+        tcmd = f"T{t}"
+        if t not in picks:
+            problems.append(f"{tcmd} ({want}): no lane has filament")
+            continue
+        lane, rank, d = picks[t]
+        have = describe(*afc["slots"].get(lane, ("", None)))
+        if rank == 3:
+            problems.append(f"{tcmd} ({want}): no lane has this material "
+                            f"(closest {lane}: {have})")
+            if cfg.get("on_mismatch") != "error":
+                out.append(f"{MARK}: {tcmd} {want}: no matching lane, left "
+                           f"on {current.get(tcmd, 'its lane')}\n")
+            continue
+        if lane in taken and not afc["multi"]:
+            problems.append(f"{tcmd} ({want}) and T{taken[lane]} both need "
+                            f"{lane}; AFC needs [AFC] "
+                            "enable_multiple_mapping: True for that")
+            continue
+        if tcmd not in current and not afc["multi"]:
+            problems.append(f"{tcmd} ({want}): AFC has no {tcmd}; adding it "
+                            "needs [AFC] enable_multiple_mapping: True")
+            continue
+        taken.setdefault(lane, t)
+        note = "" if rank == 0 else (" (same family)" if rank == 1
+                                     else " (lane material not set)")
+        if d is not None and d > 150:
+            note += " (colour differs)"
+        out.append(f"{MARK}: {tcmd} {want} -> {lane} {have}{note}\n")
+        # Kiln's tool map first: KILN_AFC replays a change of it into AFC,
+        # so both have to agree (an IFS_MAP_TOOL line also keeps Kiln's
+        # IFS_MAP_MODE MODE=loaded off the tool for this print).
+        if lane in afc["ifs"] and t in TOOLS:
+            out.append(f"IFS_MAP_TOOL TOOL={t} SLOT={afc['ifs'][lane]}\n")
+        if tcmd in current:
+            out.append(f"SET_MAP LANE={lane} MAP={tcmd}\n")
+        else:
+            out.append(f"AFC_ADD_MAPPING LANE={lane} MAPPING={tcmd}\n")
+    picks = {t: p for t, p in picks.items() if p[1] != 3}
+    return out, problems, picks
+
+
+def process(path, cfg, ctx=None, query=None, afc_query=None):
     """Edit the G-code at path. Returns (ok, message)."""
     query = query or query_printer
+    afc_query = afc_query or query_afc
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = strip_previous(f.readlines())
-    tools = used_tools(lines)
+    tools = used_tools(lines, None)
     if not tools:
         return True, "no tools used, file unchanged"
     types = config_list(lines, "filament_type")
@@ -233,14 +356,36 @@ def process(path, cfg, ctx=None, query=None):
     if not url:
         return (cfg.get("if_offline") != "error",
                 "no printer_url set (plugin config), file unchanged")
+    timeout = float(cfg.get("timeout") or 3)
+    afc = None
     try:
-        slots, present = query(url, float(cfg.get("timeout") or 3))
+        if cfg.get("use_afc", "auto") != "never":
+            afc = afc_query(url, timeout)
+        if afc is None:
+            slots, present = query(url, timeout)
     except (OSError, urllib.error.URLError, ValueError, KeyError,
             LookupError) as e:
         msg = f"printer {url} not reachable or not Kiln OS ({e})"
         if cfg.get("if_offline") == "error":
             return False, msg
         return True, msg + ", file unchanged"
+    if afc is not None:
+        out, problems, picks = afc_lines(tools, filaments, afc, cfg)
+        if problems and cfg.get("on_mismatch", "error") == "error":
+            return False, "AFC lanes don't match the file: " + "; ".join(problems)
+        block = ([f"{MARK} start (AFC lane map from {url})\n"] + out
+                 + [f"{MARK} end\n"])
+        at = 1 if lines and lines[0].startswith(";") else 0
+        lines[at:at] = block
+        with open(path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+        maps = ", ".join(f"T{t}->{picks[t][0]}" for t in tools
+                         if t in picks) or "no tool mapped"
+        return True, "AFC: " + maps + (("; " + "; ".join(problems))
+                                       if problems else "")
+    tools = [t for t in tools if t in TOOLS]
+    if not tools:
+        return True, "no tools T0-T3 used, file unchanged"
     picks = choose(tools, filaments, slots, present)
     out, problems = [], []
     for t in tools:

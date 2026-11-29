@@ -45,6 +45,31 @@ Slot materials come from the printer's touch screen or
 `IFS_SET_MATERIAL SLOT=n TYPE=PLA COLOR=RRGGBB`. A slot without a type is
 matched by colour alone.
 
+### Printers with AFC
+
+When the printer runs [AFC](https://github.com/AFCProject/AFC-Klipper-Add-On)
+(for example the KILN_AFC plugin), the plugin maps to AFC's lanes instead:
+every lane of every unit, with AFC's material and colour, and a lane counts
+as loaded when AFC says so. Each tool gets AFC's own command, after an
+`IFS_MAP_TOOL` line for a lane of an IFS unit, so Kiln's tool map agrees
+(KILN_AFC copies Kiln's tool map into AFC):
+
+```
+; kiln-orca start (AFC lane map from http://<printer-ip>)
+; kiln-orca: T0 PLA #FF0000 -> lane5 PLA #FF0000
+SET_MAP LANE=lane5 MAP=T0
+; kiln-orca: T2 PETG #FFFFFF -> lane1 PETG #FAFAFA
+IFS_MAP_TOOL TOOL=2 SLOT=1
+SET_MAP LANE=lane1 MAP=T2
+; kiln-orca end
+```
+
+A tool AFC doesn't have yet gets `AFC_ADD_MAPPING`. Two tools on one lane
+and new tools need `enable_multiple_mapping: True` in `[AFC]`; without it
+the export stops and says so. AFC keeps the map after the print (Kiln puts
+the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). Set
+`use_afc` to `never` to map to the IFS slots as on a printer without AFC.
+
 ## Requirements
 
 - OrcaSlicer with the plugin system: nightly builds or a release after 2.4.2.
@@ -72,6 +97,7 @@ matched by colour alone.
 | `on_mismatch` | `"error"` | `error`: stop the export when a tool's material is in no slot (or no slot has filament). `keep`: leave that tool on its default slot and map the rest. |
 | `if_offline` | `"skip"` | `skip`: printer unreachable, file left unchanged. `error`: stop the export. |
 | `timeout` | `3` | Seconds to wait for the printer. |
+| `use_afc` | `"auto"` | `auto`: map to AFC's lanes when the printer runs AFC (see [Printers with AFC](#printers-with-afc)). `never`: always map to the IFS slots. |
 
 ## Related: filament sync
 

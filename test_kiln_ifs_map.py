@@ -40,15 +40,20 @@ SLOTS = {1: ("PETG", (250, 250, 250)), 2: ("PLA", (0, 255, 0)),
 PRESENT = {1, 3, 4}
 
 
-def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None):
+def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None):
     def q(url, timeout):
         if fail:
             raise fail
         return slots, present
+
+    def qa(url, timeout):
+        if fail:
+            raise fail
+        return afc
     fd, p = tempfile.mkstemp(suffix=".gcode")
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q)
+    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -72,7 +77,7 @@ fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(out)
 k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
-          lambda u, t: (SLOTS, PRESENT))
+          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
 again = open(p).read()
 os.unlink(p)
 check("second run: one block", again.count(k.MARK + " start") == 1
@@ -105,6 +110,83 @@ ok, msg, out = run(GCODE, {"printer_url": "http://p"},
                    slots={s: ("", c) for s, (t, c) in SLOTS.items()})
 check("untyped slots: by colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
 
+# --- AFC on the printer ---------------------------------------------------
+# Moonraker answers as KILN_AFC on AD5X-2 does (AFC_lane objects, IFS unit)
+def afc_get(lanes, multi=True, extra=("AFC_hub IFS", "AFC_extruder extruder")):
+    objs = ["AFC", "ifs"] + list(extra) + [f"AFC_lane {n}" for n in lanes]
+
+    def get(url, timeout):
+        if url.endswith("/list"):
+            return {"objects": objs}
+        if url.endswith("query?AFC"):
+            return {"status": {"AFC": {"lanes": list(lanes),
+                                       "multiple_tool_mapping": multi}}}
+        q = url.split("query?", 1)[1]
+        names = [k.urllib.parse.unquote(x) for x in q.split("&")]
+        return {"status": {n: lanes[n.split(" ", 1)[1]] for n in names}}
+    return get
+
+
+def lane(n, mat, color, load=True, maps=(), unit="IFS"):
+    return {"lane": n, "unit": unit, "material": mat, "color": color,
+            "load": load, "tool_loaded": False, "map": list(maps)}
+
+
+LANES = {"lane1": lane(1, "PETG", "#FAFAFA", maps=["T0"]),
+         "lane2": lane(2, "PLA", "#00FF00", load=False, maps=["T1"]),
+         "lane3": lane(3, "PLA", "#E60A0A", maps=["T2"]),
+         "lane4": lane(4, "PLA", "#000000", maps=["T3"]),
+         "lane5": lane(1, "PLA", "#FF0000", maps=[], unit="Turtle_1")}
+afc = k.query_afc("http://p", 1, afc_get(LANES))
+check("afc query: lanes, present, IFS slots",
+      afc["lanes"] == list(LANES) and afc["present"] == {"lane1", "lane3", "lane4", "lane5"}
+      and afc["ifs"] == {"lane1": 1, "lane2": 2, "lane3": 3, "lane4": 4}
+      and afc["maps"]["lane1"] == ["T0"] and afc["multi"], afc)
+check("afc query: no AFC object -> None",
+      k.query_afc("http://p", 1, lambda u, t: {"objects": ["ifs", "ifs_materials"]}) is None)
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc)
+# T0 red PLA: lane3 (IFS) and lane5 (Box Turtle) both red PLA; lane5 is
+# exact red, so it wins on colour
+check("afc: SET_MAP per tool, no IFS line for a non-IFS lane",
+      ok and "SET_MAP LANE=lane5 MAP=T0" in out and "IFS_MAP_TOOL TOOL=0" not in out
+      and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out and "SET_MAP LANE=lane1 MAP=T2" in out,
+      msg + "\n" + out)
+check("afc: IFS line before its SET_MAP",
+      out.index("IFS_MAP_TOOL TOOL=2") < out.index("SET_MAP LANE=lane1"), out)
+
+# empty lane never chosen; two tools on one lane need multiple mapping
+g2 = GCODE.replace("PLA;PLA;PETG;PLA", "PLA;PLA;PLA;PLA").replace(
+    "#FF0000;#00FF00;#FFFFFF", "#000000;#00FF00;#000000")
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=afc)
+check("afc: two tools share a lane (multiple mapping on)",
+      ok and "SET_MAP LANE=lane4 MAP=T0" in out and "SET_MAP LANE=lane4 MAP=T2" in out, out)
+single = dict(afc, multi=False)
+ok, msg, out = run(g2, {"printer_url": "http://p"}, afc=single)
+check("afc: shared lane without multiple mapping stops",
+      not ok and "enable_multiple_mapping" in msg, msg)
+
+# a tool AFC doesn't have yet (T5)
+g5 = (GCODE.replace("T2\n", "T5\n")
+      .replace("120.5, 0.00, 33.1, 0.00", "120.5, 0, 0, 0, 0, 9")
+      .replace("PLA;PLA;PETG;PLA", "PLA;PLA;PETG;PLA;PLA;PETG")
+      .replace("#000000\n", "#000000;#000000;#FFFFFF\n"))
+ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=afc)
+check("afc: new tool -> AFC_ADD_MAPPING, no IFS line for T5",
+      ok and "AFC_ADD_MAPPING LANE=lane1 MAPPING=T5" in out
+      and "IFS_MAP_TOOL TOOL=5" not in out, msg + "\n" + out)
+ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=single)
+check("afc: new tool without multiple mapping stops", not ok and "T5" in msg, msg)
+
+# material on no lane
+ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc)
+check("afc: mismatch stops", not ok and "ABS" in msg and "AFC lanes" in msg, msg)
+
+# use_afc never: the IFS path even with AFC
+ok, msg, out = run(GCODE, {"printer_url": "http://p", "use_afc": "never"}, afc=afc)
+check("use_afc never: IFS slots", ok and "SET_MAP" not in out
+      and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
+
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)
 import types  # noqa: E402
@@ -129,8 +211,9 @@ sys.modules["orca"] = orca
 kp = importlib.reload(k)
 kp.KilnIfsToolMapPackage().register_capabilities()
 cap = registered[0]()
-real_query = kp.query_printer
+real_query, real_afc = kp.query_printer, kp.query_afc
 kp.query_printer = lambda url, timeout: (SLOTS, PRESENT)
+kp.query_afc = lambda url, timeout: None
 fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(GCODE)
@@ -149,7 +232,7 @@ r3 = cap.execute(ctx)
 check("orca: mismatch -> RecoverableError", r3.status == "RecoverableError", r3.message)
 os.unlink(p)
 del sys.modules["orca"]
-kp.query_printer = real_query
+kp.query_printer, kp.query_afc = real_query, real_afc
 
 if len(sys.argv) > 1:
     slots, present = k.query_printer(sys.argv[1], 5)
