@@ -557,8 +557,8 @@ color:#fff;margin-left:auto}button:disabled{opacity:.5;cursor:default}
 again (map automatically; turn it back on in the plugin's Config)</label>
 <div class="buttons">
 <button id="cancel">Cancel</button><button id="refresh">Refresh</button>
-<button id="skip" title="Send the file without a tool map">Skip mapping
-</button><button id="apply" class="primary" disabled>Apply</button></div>
+<button id="skip" title="Continue without a tool map">Skip mapping
+</button><button id="apply" class="primary" disabled>Continue</button></div>
 </footer>
 <script>
 let job=null,sel={},busy=true;
@@ -608,7 +608,7 @@ function render(){
    if(fit[1])w.push('Colour differs');note.textContent=w.join(' · ');}
   row.append(tool,pick,note);rows.append(row);}
  $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
- if(!busy)$('status').textContent=ok?'Check the lanes, then Apply.':
+ if(!busy)$('status').textContent=ok?'Check the lanes, then Continue.':
  'Fix the marked tools first.';
 }
 window.orca.onMessage(m=>{
@@ -633,7 +633,7 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
     """Show the review window; returns ("apply", {tool: lane id}),
     ("skip", None) or ("cancel", reason). Runs on the plugin's worker
     thread: the window's callbacks only queue messages.
-    turn_off(): called when Apply or Skip comes with the "don't show
+    turn_off(): called when Continue or Skip comes with the "don't show
     again" box ticked."""
     messages = queue.Queue()
     closed = threading.Event()

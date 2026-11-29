@@ -80,12 +80,13 @@ tool with the lane (or slot) the plugin picked. A note under a row says when
 the lane is only the same family, its colour differs, or its material
 differs. Change any lane in its list; empty lanes can't be picked.
 
-- **Apply** writes the map with your picks. A material you picked by hand
+- **Continue** writes the map with your picks and lets OrcaSlicer go on
+  (export, upload, or upload and print). A material you picked by hand
   is not refused; the comment line says "picked by hand".
-- **Skip mapping** sends the file without a map.
+- **Skip mapping** goes on without a map.
 - **Cancel** (or closing the window) stops the export.
 - **Refresh** reads the printer again.
-- **Don't show this window again**, ticked when you Apply or Skip, sets
+- **Don't show this window again**, ticked when you Continue or Skip, sets
   `review` back to `off` (turn it on again in the plugin's Config).
 
 The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
