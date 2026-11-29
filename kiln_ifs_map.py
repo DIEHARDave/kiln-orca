@@ -456,6 +456,68 @@ def gcode_details(lines):
             "time": stats.get("estimated printing time (normal mode)")}
 
 
+def query_extras(url, timeout, get=get_json):
+    """Print options the printer offers for the review window:
+    {"mesh": PRINT_START's mesh_every_print (None: no PRINT_START macro),
+     "timelapse": None (no timelapse plugin) or Moonraker's timelapse
+                  "enabled" setting}."""
+    base = url.rstrip("/")
+    st = get(base + "/printer/objects/query?gcode_macro%20PRINT_START"
+             "&gcode_macro%20TIMELAPSE_TAKE_FRAME", timeout)["status"]
+    ps = st.get("gcode_macro PRINT_START")
+    extras = {"mesh": None, "timelapse": None}
+    if ps:
+        extras["mesh"] = int(ps.get("mesh_every_print", 1) or 0)
+    if st.get("gcode_macro TIMELAPSE_TAKE_FRAME") is not None:
+        try:
+            tl = get(base + "/machine/timelapse/settings", timeout)
+            extras["timelapse"] = bool(tl.get("enabled"))
+        except Exception:
+            extras["timelapse"] = False
+    return extras
+
+
+START_LINE = re.compile(r"^\s*PRINT_START\b", re.I)
+FRAME_LINE = re.compile(r"^\s*TIMELAPSE_TAKE_FRAME\b", re.I)
+
+
+def file_options(lines):
+    """(LEVEL= on the PRINT_START line: 0/1, None if not set, or "none"
+    when the file has no PRINT_START line; the file takes timelapse
+    frames)."""
+    level = "none"
+    for line in lines:
+        if START_LINE.match(line):
+            m = re.search(r"\bLEVEL=(\d)", line.split(";", 1)[0], re.I)
+            level = int(m.group(1)) if m else None
+            break
+    return level, any(FRAME_LINE.match(x) for x in lines)
+
+
+def apply_options(lines, level=None, timelapse=None):
+    """Set LEVEL= on the PRINT_START line (level 0/1; None leaves it), add
+    TIMELAPSE_TAKE_FRAME at every layer change or remove it (timelapse
+    True/False; None leaves it). Returns the new lines."""
+    out, frames = [], any(FRAME_LINE.match(x) for x in lines)
+    done = False
+    for line in lines:
+        if timelapse is False and FRAME_LINE.match(line):
+            continue
+        if level is not None and not done and START_LINE.match(line):
+            done = True
+            code, sep, comment = line.rstrip("\r\n").partition(";")
+            if re.search(r"\bLEVEL=\S*", code, re.I):
+                code = re.sub(r"\bLEVEL=\S*", f"LEVEL={level}", code,
+                              flags=re.I)
+            else:
+                code = code.rstrip() + f" LEVEL={level}"
+            line = code.rstrip() + (" " + sep + comment if sep else "") + "\n"
+        out.append(line)
+        if timelapse and not frames and line.startswith(";LAYER_CHANGE"):
+            out.append("TIMELAPSE_TAKE_FRAME\n")
+    return out
+
+
 def hexcol(col):
     return "#%02X%02X%02X" % col if col else ""
 
@@ -484,6 +546,7 @@ def review_job(title, tools, filaments, details, state):
         "multi": bool(afc["multi"]) if afc is not None else False,
         "known": sorted(current) if afc is not None else None,
         "filaments": [], "lanes": [], "fit": {}, "picks": {},
+        "options": state.get("options") or {},
     }
     for s in ids:
         stype, scol = slots.get(s, ("", None))
@@ -541,6 +604,10 @@ var(--line);background:var(--bg);color:var(--fg);font:inherit}
 footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
 #status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
 white-space:pre-line}#status.bad{color:var(--bad)}
+.opts{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:10px}
+.opts:empty{display:none}
+.opt{display:flex;gap:6px;align-items:flex-start;cursor:pointer}
+.opt .sub{display:block}
 .buttons{display:flex;gap:8px;flex-wrap:wrap}
 .off{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--dim);
 margin-bottom:10px;cursor:pointer}
@@ -552,7 +619,8 @@ color:#fff;margin-left:auto}button:disabled{opacity:.5;cursor:default}
 <header><img id="thumb" alt="" hidden><div><h1 id="title"></h1>
 <div class="facts" id="facts"></div></div></header>
 <main id="rows"></main>
-<footer><div id="status">Reading the printer...</div>
+<footer><div class="opts" id="opts"></div>
+<div id="status">Reading the printer...</div>
 <label class="off"><input type="checkbox" id="off"> Don't show this window
 again (map automatically; turn it back on in the plugin's Config)</label>
 <div class="buttons">
@@ -561,7 +629,7 @@ again (map automatically; turn it back on in the plugin's Config)</label>
 </button><button id="apply" class="primary" disabled>Continue</button></div>
 </footer>
 <script>
-let job=null,sel={},busy=true;
+let job=null,sel={},opt={},busy=true;
 const $=id=>document.getElementById(id);
 function post(m){window.orca.postMessage(m);}
 function el(tag,cls,text){const e=document.createElement(tag);
@@ -607,19 +675,32 @@ function render(){
    else if(fit[0]===2)w.push('Lane material not set');
    if(fit[1])w.push('Colour differs');note.textContent=w.join(' · ');}
   row.append(tool,pick,note);rows.append(row);}
+ const box=$('opts');box.replaceChildren();
+ const o=job.options||{};
+ function check(key,text,sub){const l=el('label','opt'),c=el('input');
+  c.type='checkbox';c.checked=!!opt[key];c.disabled=busy;
+  c.onchange=()=>{opt[key]=c.checked;render();};
+  const t=el('span',null,text);t.append(el('span','sub',sub));
+  l.append(c,t);box.append(l);}
+ if(o.level)check('level','Bed mesh before printing',o.level.printer==null?
+  '':'Printer default: '+(o.level.printer?'on':'off'));
+ if(o.timelapse)check('timelapse','Timelapse',opt.timelapse&&!o.timelapse.enabled?
+  'Off in the printer\u2019s timelapse settings: turn it on there once':
+  'A frame at every layer');
  $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
  if(!busy)$('status').textContent=ok?'Check the lanes, then Continue.':
  'Fix the marked tools first.';
 }
 window.orca.onMessage(m=>{
- if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);busy=false;
+ if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);
+  opt={};for(const k in (job.options||{}))opt[k]=job.options[k].value;busy=false;
   $('status').className='';render();}
  else if(m.kind==='error'){busy=false;render();$('status').textContent=m.text;
   $('status').className='bad';}
 });
 $('apply').onclick=()=>{busy=true;render();$('status').textContent='Writing the map...';
- post({action:'apply',selection:sel,review_off:$('off').checked});};
-$('skip').onclick=()=>{busy=true;render();post({action:'skip',review_off:$('off').checked});};
+ post({action:'apply',selection:sel,options:opt,review_off:$('off').checked});};
+$('skip').onclick=()=>{busy=true;render();post({action:'skip',options:opt,review_off:$('off').checked});};
 $('cancel').onclick=()=>post({action:'cancel'});
 $('refresh').onclick=()=>{busy=true;render();$('status').textContent='Reading the printer...';
  post({action:'refresh'});};
@@ -629,12 +710,13 @@ post({action:'ready'});setInterval(()=>post({action:'heartbeat'}),1000);
 
 
 def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
-                  turn_off=None):
-    """Show the review window; returns ("apply", {tool: lane id}),
-    ("skip", None) or ("cancel", reason). Runs on the plugin's worker
-    thread: the window's callbacks only queue messages.
-    turn_off(): called when Continue or Skip comes with the "don't show
-    again" box ticked."""
+                  save=None):
+    """Show the review window; returns ("apply", {"selection": {tool:
+    lane id}, "options": {...}}), ("skip", {"selection": None, "options":
+    {...}}) or ("cancel", reason). Runs on the plugin's worker thread: the
+    window's callbacks only queue messages.
+    save(changes): stores plugin settings on Continue or Skip: review off
+    when "don't show again" is ticked, and the timelapse choice."""
     messages = queue.Queue()
     closed = threading.Event()
     beat = [time.monotonic()]
@@ -647,7 +729,7 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
         messages.put(m)
     win = ui.create_window(
         html=REVIEW_HTML, title="Kiln tool map", width=600,
-        height=min(820, 300 + 80 * len(job["filaments"])),
+        height=min(820, 360 + 80 * len(job["filaments"])),
         style=ui.WINDOW_MODAL, on_message=on_message, on_close=closed.set)
     try:
         while True:
@@ -677,12 +759,20 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                 sel = m.get("selection")
                 if action == "apply" and not isinstance(sel, dict):
                     continue
-                if m.get("review_off") and turn_off is not None:
+                opts = m.get("options")
+                opts = opts if isinstance(opts, dict) else {}
+                changes = {}
+                if m.get("review_off"):
+                    changes["review"] = "off"
+                if "timelapse" in opts:
+                    changes["timelapse"] = bool(opts["timelapse"])
+                if changes and save is not None:
                     try:
-                        turn_off()
+                        save(changes)
                     except Exception:
-                        pass	# the map still goes out; review stays on
-                return action, (sel if action == "apply" else None)
+                        pass	# the file still goes out
+                return action, {"selection": sel if action == "apply"
+                                else None, "options": opts}
     finally:
         win.close()
         # The window goes away later on the GUI thread; don't wait long.
@@ -691,12 +781,14 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
             time.sleep(0.05)
 
 
-def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
+def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
+            extras_query=None):
     """Edit the G-code at path. Returns (ok, message).
-    review(job, refresh) -> ("apply", {tool: id}) | ("skip", None) |
-    ("cancel", reason): lets the user check or change the picks first."""
+    review(job, refresh) -> see review_dialog: lets the user check or
+    change the picks, the bed mesh and timelapse first."""
     query = query or query_printer
     afc_query = afc_query or query_afc
+    extras_query = extras_query or query_extras
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = strip_previous(f.readlines())
     tools = used_tools(lines, None)
@@ -723,6 +815,26 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
             state.update(afc=None, slots=slots, present=present)
         else:
             state.update(afc=afc)
+        if review is not None:
+            # Bed mesh / timelapse boxes: only what both file and printer
+            # support; a failed query just leaves the boxes out.
+            try:
+                extras = extras_query(url, timeout)
+            except Exception:
+                extras = {"mesh": None, "timelapse": None}
+            level, frames = file_options(lines)
+            options = {}
+            if level != "none":
+                default = level if level is not None else extras["mesh"]
+                options["level"] = {
+                    "value": bool(1 if default is None else default),
+                    "printer": extras["mesh"]}
+            if extras["timelapse"] is not None:
+                last = cfg.get("timelapse")
+                options["timelapse"] = {
+                    "value": bool(frames if last is None else last),
+                    "enabled": extras["timelapse"]}
+            state["options"] = options
     try:
         read_printer()
     except Exception as e:
@@ -752,14 +864,31 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
         def refresh():
             read_printer()
             return review_job(title, tools, filaments, details, state)
-        action, sel = review(review_job(title, tools, filaments, details,
-                                        state), refresh)
+        action, answer = review(review_job(title, tools, filaments, details,
+                                           state), refresh)
+        if action not in ("apply", "skip"):
+            return False, answer or "cancelled in the review window"
+        opts = answer.get("options") or {}
+        offered = state.get("options") or {}
+        level = (int(bool(opts["level"])) if "level" in opts
+                 and "level" in offered else None)
+        timelapse = (bool(opts["timelapse"]) if "timelapse" in opts
+                     and "timelapse" in offered else None)
+        lines = apply_options(lines, level, timelapse)
+        notes = []
+        if level is not None:
+            notes.append(f"bed mesh {'on' if level else 'off'}")
+        if timelapse is not None:
+            notes.append(f"timelapse {'on' if timelapse else 'off'}")
         if action == "skip":
-            return True, "mapping skipped in the review window, file unchanged"
-        if action != "apply":
-            return False, sel or "cancelled in the review window"
+            if notes:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+            return True, "mapping skipped in the review window" + (
+                "; " + ", ".join(notes) if notes else ", file unchanged")
         conv = str if state["afc"] is not None else int
-        chosen = {int(t): conv(s) for t, s in sel.items() if s}
+        chosen = {int(t): conv(s) for t, s in answer["selection"].items()
+                  if s}
     afc = state["afc"]
     if afc is not None:
         out, problems, picks = afc_lines(tools, filaments, afc, cfg, chosen)
@@ -785,6 +914,8 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
     else:
         maps = ", ".join(f"T{t}->slot {picks[t][0]}" for t in tools
                          if t in picks) or "no tool mapped"
+    if chosen is not None and notes:
+        maps += "; " + ", ".join(notes)
     return True, maps + (("; " + "; ".join(problems)) if problems else "")
 
 
@@ -821,10 +952,10 @@ if orca is not None:
                     return bool(ctx.cancelled())
                 except Exception:
                     return False
-            def turn_off():
-                self.save_config(json.dumps(dict(cfg, review="off")))
+            def save(changes):
+                self.save_config(json.dumps(dict(cfg, **changes)))
             return lambda job, refresh: review_dialog(
-                ui, job, refresh, cancelled, turn_off=turn_off)
+                ui, job, refresh, cancelled, save=save)
 
         def execute(self, ctx):
             if ctx.step != orca.slicing.Step.psGCodePostProcess:

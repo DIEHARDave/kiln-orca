@@ -89,6 +89,20 @@ differs. Change any lane in its list; empty lanes can't be picked.
 - **Don't show this window again**, ticked when you Continue or Skip, sets
   `review` back to `off` (turn it on again in the plugin's Config).
 
+Two boxes set print options for this file only (with Continue and with
+Skip mapping):
+
+- **Bed mesh before printing**: `LEVEL=1` or `LEVEL=0` on the file's
+  `PRINT_START` line. It starts as the file's own `LEVEL=`, else the
+  printer's `mesh_every_print`. Shown only when the file starts with
+  `PRINT_START` (the Kiln profiles do).
+- **Timelapse** (printers with the timelapse plugin): adds
+  `TIMELAPSE_TAKE_FRAME` at every layer change, or removes the file's
+  frame lines. It starts as your last choice. Frames are only taken while
+  timelapse is enabled in the printer's timelapse settings (Fluidd's
+  Timelapse tab); the window says when it is off. Turn it on there once:
+  a print without frame lines then makes no video.
+
 The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
 older one the plugin maps without asking. It works with AFC's multiple tool
 mapping and with tools above T3, which the separate "AFC tool remap" plugin
