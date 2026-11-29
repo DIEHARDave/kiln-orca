@@ -613,7 +613,7 @@ transparent 3px 6px)}
 select{flex:1;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid
 var(--line);background:var(--bg);color:var(--fg);font:inherit}
 .note{grid-column:1/-1;font-size:12px;color:var(--warn)}
-.note.bad{color:var(--bad)}.note:empty{display:none}
+.note.bad{color:var(--bad)}.note:empty{display:none}.sub.alert{color:var(--bad);font-weight:700}
 footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
 #status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
 white-space:pre-line}#status.bad{color:var(--bad)}
@@ -690,16 +690,16 @@ function render(){
   row.append(tool,pick,note);rows.append(row);}
  const box=$('opts');box.replaceChildren();
  const o=job.options||{};
- function check(key,text,sub){const l=el('label','opt'),c=el('input');
+ function check(key,text,sub,alert){const l=el('label','opt'),c=el('input');
   c.type='checkbox';c.checked=!!opt[key];c.disabled=busy;
   c.onchange=()=>{opt[key]=c.checked;render();};
-  const t=el('span',null,text);t.append(el('span','sub',sub));
+  const t=el('span',null,text);t.append(el('span',alert?'sub alert':'sub',sub));
   l.append(c,t);box.append(l);}
  if(o.level)check('level','Bed mesh before printing',o.level.printer==null?
   '':'Printer default: '+(o.level.printer?'on':'off'));
  if(o.timelapse)check('timelapse','Timelapse',opt.timelapse&&!o.timelapse.enabled?
   'Off in the printer\u2019s timelapse settings: turn it on there once':
-  'A frame at every layer');
+  'A frame at every layer',opt.timelapse&&!o.timelapse.enabled);
  $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
  if(!busy)$('status').textContent=ok?'Check the lanes, then Continue.':
  'Fix the marked tools first.';
