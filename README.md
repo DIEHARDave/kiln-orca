@@ -85,6 +85,8 @@ differs. Change any lane in its list; empty lanes can't be picked.
 - **Skip mapping** sends the file without a map.
 - **Cancel** (or closing the window) stops the export.
 - **Refresh** reads the printer again.
+- **Don't show this window again**, ticked when you Apply or Skip, sets
+  `review` back to `off` (turn it on again in the plugin's Config).
 
 The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
 older one the plugin maps without asking. It works with AFC's multiple tool

@@ -5,6 +5,7 @@ usage: python3 test_kiln_ifs_map.py [PRINTER_URL]
 With PRINTER_URL (e.g. http://<printer-ip>) the printer's live slots are
 also read (read-only query) and a sample file is mapped against them.
 """
+import json
 import os
 import sys
 import tempfile
@@ -343,6 +344,16 @@ def broken():
 res = k.review_dialog(ui, job0, broken)
 check("dialog: refresh error shown, skip works",
       res == ("skip", None) and ui.win.posts[1]["kind"] == "error", ui.win.posts)
+off = []
+ui = FakeUI([{"action": "ready"},
+             {"action": "skip", "review_off": True}])
+res = k.review_dialog(ui, job0, None, turn_off=lambda: off.append(1))
+check("dialog: \"don't show again\" turns review off", res == ("skip", None)
+      and off == [1], (res, off))
+ui = FakeUI([{"action": "ready"}, {"action": "cancel", "review_off": True}])
+off = []
+k.review_dialog(ui, job0, None, turn_off=lambda: off.append(1))
+check("dialog: cancel never turns review off", off == [])
 ui = FakeUI([])
 check("dialog: a window that never answers is given up",
       k.review_dialog(ui, job0, None, stall=0.3)[0] == "cancel")
@@ -394,14 +405,20 @@ check("orca: mismatch -> RecoverableError", r3.status == "RecoverableError", r3.
 with open(p, "w") as f:
     f.write(GCODE)
 orca.host = types.SimpleNamespace(ui=FakeUI(
-    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"}}]))
+    [{"action": "ready"}, {"action": "apply", "selection": {"0": "4", "2": "1"},
+                           "review_off": True}]))
 cap.get_config = lambda: '{"printer_url": "http://p", "review": "on"}'
+saved = []
+cap.save_config = saved.append
 ctx.cancelled = lambda: False
 ctx.output_name = "Tetris.gcode"
 r4 = cap.execute(ctx)
 check("orca: review on opens the window and writes its picks",
       r4.status == "Success" and "IFS_MAP_TOOL TOOL=0 SLOT=4" in open(p).read()
       and orca.host.ui.win.posts[0]["job"]["title"] == "Tetris", r4.message)
+check("orca: \"don't show again\" saves review off, keeps the rest",
+      len(saved) == 1 and json.loads(saved[0])["review"] == "off"
+      and json.loads(saved[0])["printer_url"] == "http://p", saved)
 os.unlink(p)
 del sys.modules["orca"]
 kp.query_printer, kp.query_afc = real_query, real_afc

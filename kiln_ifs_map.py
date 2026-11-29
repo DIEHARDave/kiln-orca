@@ -542,6 +542,8 @@ footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
 #status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
 white-space:pre-line}#status.bad{color:var(--bad)}
 .buttons{display:flex;gap:8px;flex-wrap:wrap}
+.off{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--dim);
+margin-bottom:10px;cursor:pointer}
 button{padding:8px 14px;border-radius:6px;border:1px solid var(--line);
 background:var(--btn);color:var(--fg);font:inherit;cursor:pointer}
 button.primary{background:var(--accent);border-color:var(--accent);
@@ -550,7 +552,10 @@ color:#fff;margin-left:auto}button:disabled{opacity:.5;cursor:default}
 <header><img id="thumb" alt="" hidden><div><h1 id="title"></h1>
 <div class="facts" id="facts"></div></div></header>
 <main id="rows"></main>
-<footer><div id="status">Reading the printer...</div><div class="buttons">
+<footer><div id="status">Reading the printer...</div>
+<label class="off"><input type="checkbox" id="off"> Don't show this window
+again (map automatically; turn it back on in the plugin's Config)</label>
+<div class="buttons">
 <button id="cancel">Cancel</button><button id="refresh">Refresh</button>
 <button id="skip" title="Send the file without a tool map">Skip mapping
 </button><button id="apply" class="primary" disabled>Apply</button></div>
@@ -613,8 +618,8 @@ window.orca.onMessage(m=>{
   $('status').className='bad';}
 });
 $('apply').onclick=()=>{busy=true;render();$('status').textContent='Writing the map...';
- post({action:'apply',selection:sel});};
-$('skip').onclick=()=>{busy=true;render();post({action:'skip'});};
+ post({action:'apply',selection:sel,review_off:$('off').checked});};
+$('skip').onclick=()=>{busy=true;render();post({action:'skip',review_off:$('off').checked});};
 $('cancel').onclick=()=>post({action:'cancel'});
 $('refresh').onclick=()=>{busy=true;render();$('status').textContent='Reading the printer...';
  post({action:'refresh'});};
@@ -623,10 +628,13 @@ post({action:'ready'});setInterval(()=>post({action:'heartbeat'}),1000);
 """
 
 
-def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.):
+def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
+                  turn_off=None):
     """Show the review window; returns ("apply", {tool: lane id}),
     ("skip", None) or ("cancel", reason). Runs on the plugin's worker
-    thread: the window's callbacks only queue messages."""
+    thread: the window's callbacks only queue messages.
+    turn_off(): called when Apply or Skip comes with the "don't show
+    again" box ticked."""
     messages = queue.Queue()
     closed = threading.Event()
     beat = [time.monotonic()]
@@ -663,14 +671,18 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.):
                 except Exception as e:
                     win.post({"kind": "error",
                               "text": f"Printer not read: {e}"})
-            elif action == "skip":
-                return "skip", None
             elif action == "cancel":
                 return "cancel", "cancelled in the review window"
-            elif action == "apply":
+            elif action in ("apply", "skip"):
                 sel = m.get("selection")
-                if isinstance(sel, dict):
-                    return "apply", sel
+                if action == "apply" and not isinstance(sel, dict):
+                    continue
+                if m.get("review_off") and turn_off is not None:
+                    try:
+                        turn_off()
+                    except Exception:
+                        pass	# the map still goes out; review stays on
+                return action, (sel if action == "apply" else None)
     finally:
         win.close()
         # The window goes away later on the GUI thread; don't wait long.
@@ -809,8 +821,10 @@ if orca is not None:
                     return bool(ctx.cancelled())
                 except Exception:
                     return False
-            return lambda job, refresh: review_dialog(ui, job, refresh,
-                                                      cancelled)
+            def turn_off():
+                self.save_config(json.dumps(dict(cfg, review="off")))
+            return lambda job, refresh: review_dialog(
+                ui, job, refresh, cancelled, turn_off=turn_off)
 
         def execute(self, ctx):
             if ctx.step != orca.slicing.Step.psGCodePostProcess:
