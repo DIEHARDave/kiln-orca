@@ -67,6 +67,22 @@ check("family", k.family("PLA-CF") == "PLA" and k.family("SILK") == "PLA")
 check("rank", [k.material_rank("PLA", x) for x in ("PLA", "PLA-CF", "", "PETG")]
       == [0, 1, 2, 3])
 
+# colour over exact material within a family (AD5X-2: red PLA+, black PLA)
+RED, DARKRED, BLACK = (255, 0, 0), (212, 24, 28), (0, 0, 0)
+fil = {1: ("PLA", RED)}
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("close colour, same family beats far colour, exact", pick[1][0] == 1, pick)
+pick = k.choose([1], fil, {1: ("PLA+", DARKRED), 4: ("PLA", (230, 10, 10))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both close: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PLA+", BLACK), 4: ("PLA", (255, 255, 255))},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("both far: exact material wins", pick[1][0] == 4, pick)
+pick = k.choose([1], fil, {1: ("PETG", RED), 4: ("PLA", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("other material never wins on colour", pick[1][0] == 4, pick)
+
 ok, msg, out = run(GCODE, {"printer_url": "http://p"})
 check("maps by material and colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out
       and "IFS_MAP_TOOL TOOL=2 SLOT=1" in out, msg + "\n" + out)

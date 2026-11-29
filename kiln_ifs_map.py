@@ -20,7 +20,8 @@ G-code post-process step (export or upload) this plugin:
 2. asks the printer's Moonraker what is in each slot
    (GET /printer/objects/query?ifs_materials&ifs);
 3. picks for each tool the slot with the same material (exact, then the
-   same family: PLA-CF ~ PLA) and the nearest colour;
+   same family: PLA-CF ~ PLA) and the nearest colour; a same-family slot
+   of a close colour beats an exact-material slot of a different colour;
 4. writes one IFS_MAP_TOOL line per used tool at the top of the file.
 
 Nothing to install on the printer: Kiln OS has IFS_MAP_TOOL and the
@@ -69,6 +70,10 @@ DEFAULTS = {
 }
 # OrcaSlicer filament_type -> IFS family (Kiln OS slot types: PLA, PLA-CF,
 # SILK, TPU, ABS, PETG, PETG-CF, or what the user typed)
+# Redmean distance above which two colours count as different (red vs
+# black ~ 575, red vs a darker red ~ 60).
+COLOR_FAR = 150
+
 FAMILY = {"SILK": "PLA", "PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
 
 
@@ -174,6 +179,12 @@ def choose(tools, filaments, slots, present, ids=SLOTS, home=None):
     ids: the slots to try, in order (IFS slots 1-4, or AFC lane names)
     home: home(t, s) is True for the slot tool t uses unmapped; it wins a
           tie (default: T(n) -> slot n+1)
+
+    The same material and the same family (PLA+ for PLA) count as one
+    group: within it a slot of a close colour (distance <= COLOR_FAR)
+    beats a slot of a different colour, so red PLA goes to red PLA+
+    rather than to black PLA. Among close colours the exact material wins,
+    then the nearest colour.
     """
     if home is None:
         def home(t, s):
@@ -188,7 +199,9 @@ def choose(tools, filaments, slots, present, ids=SLOTS, home=None):
             stype, scol = slots.get(s, ("", None))
             rank = material_rank(ftype, stype)
             d = color_distance(fcol, scol)
-            key = (rank, d if d is not None else 1000., not home(t, s), i)
+            far = d is not None and d > COLOR_FAR
+            key = (0 if rank <= 1 else rank, far, rank,
+                   d if d is not None else 1000., not home(t, s), i)
             if best is None or key < best[0]:
                 best = (key, s, rank, d)
         if best is not None:
@@ -322,7 +335,7 @@ def afc_lines(tools, filaments, afc, cfg):
         taken.setdefault(lane, t)
         note = "" if rank == 0 else (" (same family)" if rank == 1
                                      else " (lane material not set)")
-        if d is not None and d > 150:
+        if d is not None and d > COLOR_FAR:
             note += " (colour differs)"
         out.append(f"{MARK}: {tcmd} {want} -> {lane} {have}{note}\n")
         # Kiln's tool map first: KILN_AFC replays a change of it into AFC,
@@ -412,7 +425,7 @@ def process(path, cfg, ctx=None, query=None, afc_query=None):
             continue
         note = "" if rank == 0 else (" (same family)" if rank == 1
                                      else " (slot type not set)")
-        if d is not None and d > 150:
+        if d is not None and d > COLOR_FAR:
             note += " (colour differs)"
         out.append(f"{MARK}: T{t} {want} -> slot {s} {have}{note}\n")
         out.append(f"IFS_MAP_TOOL TOOL={t} SLOT={s}\n")
