@@ -318,6 +318,32 @@ check("options: no PRINT_START line / no timelapse plugin -> no boxes,"
       " answers ignored", seen["job"]["options"] == {}
       and "LEVEL=" not in out and "TIMELAPSE" not in out, (seen["job"], out))
 
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "adaptive": False}))
+check("options: mesh area offered with the printer's adaptive_mesh",
+      seen["job"]["options"]["adaptive"] == {"value": True, "printer": 1},
+      seen["job"]["options"])
+check("options: full bed -> LEVEL=1 ADAPTIVE=0",
+      ok and "TOOL=0 LEVEL=1 ADAPTIVE=0 ; start" in out
+      and "bed mesh full bed" in msg, msg + "\n" + out)
+ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
+                    extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                    review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                  {"level": True, "adaptive": True}))
+check("options: file's ADAPTIVE= is the default, replaced in place",
+      seen["job"]["options"]["adaptive"]["value"] is False
+      and "LEVEL=1 ADAPTIVE=1 ; start" in out2 and out2.count("ADAPTIVE=") == 1
+      and "bed mesh adaptive" in msg, msg + "\n" + out2)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "adaptive": 1, "timelapse": None},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False, "adaptive": False}))
+check("options: mesh off -> ADAPTIVE= left out",
+      ok and "LEVEL=0 ; start" in out and "ADAPTIVE=" not in out
+      and "bed mesh off" in msg, msg + "\n" + out)
+
 
 def extras_get(status, settings=None):
     def get(url, timeout):
@@ -331,12 +357,14 @@ def extras_get(status, settings=None):
 
 check("extras: mesh and timelapse enabled",
       k.query_extras("http://p", 1, extras_get(
-          {"gcode_macro PRINT_START": {"mesh_every_print": 0},
+          {"gcode_macro PRINT_START": {"mesh_every_print": 0,
+                                       "adaptive_mesh": 0},
            "gcode_macro TIMELAPSE_TAKE_FRAME": {"enable": False}},
-          {"enabled": True})) == {"mesh": 0, "timelapse": True})
+          {"enabled": True})) == {"mesh": 0, "adaptive": 0,
+                                  "timelapse": True})
 check("extras: no macros -> nothing offered",
       k.query_extras("http://p", 1, extras_get({}))
-      == {"mesh": None, "timelapse": None})
+      == {"mesh": None, "adaptive": None, "timelapse": None})
 
 # one network grant for the whole printer: OrcaSlicer's audit hook sees
 # the bare scheme://host first

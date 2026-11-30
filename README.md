@@ -89,13 +89,19 @@ differs. Change any lane in its list; empty lanes can't be picked.
 - **Don't show this window again**, ticked when you Continue or Skip, sets
   `review` back to `off` (turn it on again in the plugin's Config).
 
-Two boxes set print options for this file only (with Continue and with
+These set print options for this file only (with Continue and with
 Skip mapping):
 
 - **Bed mesh before printing**: `LEVEL=1` or `LEVEL=0` on the file's
   `PRINT_START` line. It starts as the file's own `LEVEL=`, else the
   printer's `mesh_every_print`. Shown only when the file starts with
   `PRINT_START` (the Kiln profiles do).
+- **Mesh area** (next to the bed mesh box, used only while it is
+  ticked): **Full bed** writes `ADAPTIVE=0`, **Adaptive (print area)**
+  writes `ADAPTIVE=1` on the same line. It starts as the file's own
+  `ADAPTIVE=`, else the printer's `adaptive_mesh`. With the bed mesh off,
+  `ADAPTIVE=` is left as it is. Adaptive needs the slicer's object labels
+  (Orca: Label objects); without them the printer probes the whole bed.
 - **Timelapse** (printers with the timelapse plugin): adds
   `TIMELAPSE_TAKE_FRAME` at every layer change, or removes the file's
   frame lines. It starts as your last choice. Frames are only taken while

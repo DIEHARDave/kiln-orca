@@ -472,15 +472,17 @@ def gcode_details(lines):
 def query_extras(url, timeout, get=get_json):
     """Print options the printer offers for the review window:
     {"mesh": PRINT_START's mesh_every_print (None: no PRINT_START macro),
+     "adaptive": PRINT_START's adaptive_mesh (None: no PRINT_START macro),
      "timelapse": None (no timelapse plugin) or Moonraker's timelapse
                   "enabled" setting}."""
     base = url.rstrip("/")
     st = get(base + "/printer/objects/query?gcode_macro%20PRINT_START"
              "&gcode_macro%20TIMELAPSE_TAKE_FRAME", timeout)["status"]
     ps = st.get("gcode_macro PRINT_START")
-    extras = {"mesh": None, "timelapse": None}
+    extras = {"mesh": None, "adaptive": None, "timelapse": None}
     if ps:
         extras["mesh"] = int(ps.get("mesh_every_print", 1) or 0)
+        extras["adaptive"] = int(ps.get("adaptive_mesh", 1) or 0)
     if st.get("gcode_macro TIMELAPSE_TAKE_FRAME") is not None:
         try:
             tl = get(base + "/machine/timelapse/settings", timeout)
@@ -497,33 +499,44 @@ FRAME_LINE = re.compile(r"^\s*TIMELAPSE_TAKE_FRAME\b", re.I)
 def file_options(lines):
     """(LEVEL= on the PRINT_START line: 0/1, None if not set, or "none"
     when the file has no PRINT_START line; the file takes timelapse
-    frames)."""
-    level = "none"
+    frames; ADAPTIVE= on that line: 0/1, None if not set or no line)."""
+    level, adaptive = "none", None
     for line in lines:
         if START_LINE.match(line):
-            m = re.search(r"\bLEVEL=(\d)", line.split(";", 1)[0], re.I)
+            code = line.split(";", 1)[0]
+            m = re.search(r"\bLEVEL=(\d)", code, re.I)
             level = int(m.group(1)) if m else None
+            m = re.search(r"\bADAPTIVE=(\d)", code, re.I)
+            adaptive = int(m.group(1)) if m else None
             break
-    return level, any(FRAME_LINE.match(x) for x in lines)
+    return level, any(FRAME_LINE.match(x) for x in lines), adaptive
 
 
-def apply_options(lines, level=None, timelapse=None):
-    """Set LEVEL= on the PRINT_START line (level 0/1; None leaves it), add
+def set_param(code, name, value):
+    """code with NAME=value set (replaced, or added at the end)."""
+    pat = r"\b" + name + r"=\S*"
+    if re.search(pat, code, re.I):
+        return re.sub(pat, f"{name}={value}", code, flags=re.I)
+    return code.rstrip() + f" {name}={value}"
+
+
+def apply_options(lines, level=None, timelapse=None, adaptive=None):
+    """Set LEVEL= on the PRINT_START line (level 0/1; None leaves it) and
+    ADAPTIVE= (adaptive 1/0: print area / whole bed; None leaves it), add
     TIMELAPSE_TAKE_FRAME at every layer change or remove it (timelapse
     True/False; None leaves it). Returns the new lines."""
     out, frames = [], any(FRAME_LINE.match(x) for x in lines)
-    done = False
+    done = level is None and adaptive is None
     for line in lines:
         if timelapse is False and FRAME_LINE.match(line):
             continue
-        if level is not None and not done and START_LINE.match(line):
+        if not done and START_LINE.match(line):
             done = True
             code, sep, comment = line.rstrip("\r\n").partition(";")
-            if re.search(r"\bLEVEL=\S*", code, re.I):
-                code = re.sub(r"\bLEVEL=\S*", f"LEVEL={level}", code,
-                              flags=re.I)
-            else:
-                code = code.rstrip() + f" LEVEL={level}"
+            if level is not None:
+                code = set_param(code, "LEVEL", level)
+            if adaptive is not None:
+                code = set_param(code, "ADAPTIVE", adaptive)
             line = code.rstrip() + (" " + sep + comment if sep else "") + "\n"
         out.append(line)
         if timelapse and not frames and line.startswith(";LAYER_CHANGE"):
@@ -620,7 +633,7 @@ white-space:pre-line}#status.bad{color:var(--bad)}
 .opts{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:10px}
 .opts:empty{display:none}
 .opt{display:flex;gap:6px;align-items:flex-start;cursor:pointer}
-.opt .sub{display:block}
+.opt .sub{display:block}.opt select{flex:none;padding:3px 6px}
 .buttons{display:flex;gap:8px;flex-wrap:wrap}
 .off{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--dim);
 margin-bottom:10px;cursor:pointer}
@@ -697,6 +710,15 @@ function render(){
   l.append(c,t);box.append(l);}
  if(o.level)check('level','Bed mesh before printing',o.level.printer==null?
   '':'Printer default: '+(o.level.printer?'on':'off'));
+ if(o.level&&o.adaptive){const l=el('label','opt'),s=el('select');
+  for(const [v,t] of [['0','Full bed'],['1','Adaptive (print area)']]){
+   const e=el('option',null,t);e.value=v;s.append(e);}
+  s.value=opt.adaptive?'1':'0';s.disabled=busy||!opt.level;
+  s.onchange=()=>{opt.adaptive=s.value==='1';render();};
+  const t=el('span',null,'Mesh area');t.append(el('span','sub',
+   o.adaptive.printer==null?'':'Printer default: '+
+   (o.adaptive.printer?'adaptive':'full bed')));
+  l.append(t,s);box.append(l);}
  if(o.timelapse)check('timelapse','Timelapse',opt.timelapse&&!o.timelapse.enabled?
   'Off in the printer\u2019s timelapse settings: turn it on there once':
   'A frame at every layer',opt.timelapse&&!o.timelapse.enabled);
@@ -834,14 +856,21 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
             try:
                 extras = extras_query(url, timeout)
             except Exception:
-                extras = {"mesh": None, "timelapse": None}
-            level, frames = file_options(lines)
+                extras = {"mesh": None, "adaptive": None,
+                          "timelapse": None}
+            level, frames, adaptive = file_options(lines)
             options = {}
             if level != "none":
                 default = level if level is not None else extras["mesh"]
                 options["level"] = {
                     "value": bool(1 if default is None else default),
                     "printer": extras["mesh"]}
+                if extras.get("adaptive") is not None or adaptive is not None:
+                    default = (adaptive if adaptive is not None
+                               else extras.get("adaptive"))
+                    options["adaptive"] = {
+                        "value": bool(default),
+                        "printer": extras.get("adaptive")}
             if extras["timelapse"] is not None:
                 last = cfg.get("timelapse")
                 options["timelapse"] = {
@@ -888,10 +917,15 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                  and "level" in offered else None)
         timelapse = (bool(opts["timelapse"]) if "timelapse" in opts
                      and "timelapse" in offered else None)
-        lines = apply_options(lines, level, timelapse)
+        # Mesh area only matters with a mesh; left as it is otherwise.
+        adaptive = (int(bool(opts["adaptive"])) if level and "adaptive"
+                    in opts and "adaptive" in offered else None)
+        lines = apply_options(lines, level, timelapse, adaptive)
         notes = []
         if level is not None:
-            notes.append(f"bed mesh {'on' if level else 'off'}")
+            notes.append("bed mesh " + ("off" if not level else
+                         "on" if adaptive is None else
+                         "adaptive" if adaptive else "full bed"))
         if timelapse is not None:
             notes.append(f"timelapse {'on' if timelapse else 'off'}")
         if action == "skip":
