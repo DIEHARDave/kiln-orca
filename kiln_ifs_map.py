@@ -744,6 +744,17 @@ post({action:'ready'});setInterval(()=>post({action:'heartbeat'}),1000);
 """
 
 
+def window_height(job, cap=900):
+    """Review window height (DIPs) that shows every tool row and the
+    footer without scrolling, up to cap; the window can't be resized from
+    the plugin once open. Title bar + header ~180, footer ~190, a tool row
+    with its note ~96, each line of print options ~52 (the mesh boxes take
+    one, timelapse wraps to a second)."""
+    opts = job.get("options") or {}
+    lines = (1 if "level" in opts else 0) + (1 if "timelapse" in opts else 0)
+    return min(cap, 370 + 96 * len(job["filaments"]) + 52 * lines)
+
+
 def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                   save=None):
     """Show the review window; returns ("apply", {"selection": {tool:
@@ -764,7 +775,7 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
         messages.put(m)
     win = ui.create_window(
         html=REVIEW_HTML, title="Kiln tool map", width=600,
-        height=min(820, 360 + 80 * len(job["filaments"])),
+        height=window_height(job),
         style=ui.WINDOW_MODAL, on_message=on_message, on_close=closed.set)
     try:
         while True:

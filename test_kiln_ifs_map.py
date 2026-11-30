@@ -366,6 +366,17 @@ check("extras: no macros -> nothing offered",
       k.query_extras("http://p", 1, extras_get({}))
       == {"mesh": None, "adaptive": None, "timelapse": None})
 
+
+def height(n, opts):
+    return k.window_height({"filaments": [None] * n, "options": opts})
+
+
+both = {"level": {}, "timelapse": {}}
+check("window: grows with tools and option lines, capped",
+      height(1, {}) < height(2, {}) < height(2, both) < height(3, both)
+      and height(2, both) >= 620 and height(12, both) == 900,
+      [height(1, {}), height(2, both), height(12, both)])
+
 # one network grant for the whole printer: OrcaSlicer's audit hook sees
 # the bare scheme://host first
 audited = []
