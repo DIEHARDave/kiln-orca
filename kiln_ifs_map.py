@@ -124,6 +124,59 @@ def used_tools(lines, tools=TOOLS):
     return sorted(t for t in used if tools is None or t in tools)
 
 
+def renumber_tools(lines, tools, keep=TOOLS):
+    """Move tools above T3 onto free numbers T0-T3, for Kiln's own IFS
+    (no AFC), which knows T0-T3 only: a T4 there fails the print with
+    'IFS_SWAP CHANNEL=5'. Returns (lines, {old: new}); ({} when nothing
+    moves). LookupError when the file uses more tools than there are.
+
+    Rewrites the T<n> commands and PRINT_START/START_PRINT TOOL=, and
+    swaps the two entries of every per-filament config list (filament_type,
+    filament_colour, filament used, ...: lists as long as filament_colour),
+    so the printer reads each moved tool's own material and colour."""
+    high = [t for t in tools if t not in keep]
+    if not high:
+        return lines, {}
+    if len(tools) > len(keep):
+        raise LookupError(
+            "the file uses %d tools (%s); without AFC the IFS takes %d "
+            "(T%d-T%d)" % (len(tools), ", ".join(f"T{t}" for t in tools),
+                           len(keep), keep[0], keep[-1]))
+    free = [t for t in keep if t not in tools]
+    ren = dict(zip(high, free))
+    nfil = len(config_list(lines, "filament_colour"))
+    tcmd = re.compile(r"^(\s*T)([0-9]+)\b")
+    tool = re.compile(r"^(\s*(?:PRINT_START|START_PRINT)\b.*\bTOOL=)([0-9]+)\b",
+                      re.I)
+    # Per-filament keys only: other lists can have as many entries by
+    # chance (printable_area = 0x0,220x0,220x220,0x220)
+    conf = re.compile(r"^(;\s*(?:filament[^=;]*|default_filament_colour"
+                      r"|nozzle_temperature(?:_initial_layer)?"
+                      r"|[a-z_]*_plate_temp(?:_initial_layer)?)"
+                      r"\s*=\s*)(.*?)(\s*)$")
+    out = []
+    for line in lines:
+        if line.startswith(";"):
+            m = conf.match(line)
+            if m and nfil > 1:
+                raw = m.group(2)
+                sep = ";" if ";" in raw or "," not in raw else ","
+                items = [v.strip() for v in raw.split(sep)]
+                if len(items) == nfil and max(ren) < nfil:
+                    for a, b in ren.items():
+                        items[a], items[b] = items[b], items[a]
+                    join = sep + " " if (sep + " ") in raw else sep
+                    line = m.group(1) + join.join(items) + m.group(3)
+            out.append(line)
+            continue
+        m = tcmd.match(line) or tool.match(line)
+        if m and int(m.group(2)) in ren:
+            line = (m.group(1) + str(ren[int(m.group(2))])
+                    + line[m.end(2):])
+        out.append(line)
+    return out, ren
+
+
 def strip_previous(lines):
     """Drop the lines an earlier run of this plugin added."""
     out, skip = [], False
@@ -905,10 +958,23 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
         if cfg.get("if_offline") == "error":
             return False, msg
         return True, msg + ", file unchanged"
+    renamed = {}
     if state["afc"] is None:
-        tools = [t for t in tools if t in TOOLS]
-        if not tools:
-            return True, "no tools T0-T3 used, file unchanged"
+        # Kiln's own IFS knows T0-T3 only: move higher tools onto free
+        # numbers (file still unchanged until it is written below)
+        try:
+            lines, renamed = renumber_tools(lines, tools)
+        except LookupError as e:
+            return False, str(e)
+        if renamed:
+            tools = sorted(renamed.get(t, t) for t in tools)
+            types = config_list(lines, "filament_type")
+            colors = config_list(lines, "filament_colour")
+            filaments = {t: (types[t] if t < len(types) else "",
+                             parse_color(colors[t]) if t < len(colors)
+                             else None)
+                         for t in tools}
+    moved = ", ".join(f"T{a}->T{b}" for a, b in sorted(renamed.items()))
     chosen = None
     if review is not None:
         details = gcode_details(lines)
@@ -939,6 +1005,8 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                          "adaptive" if adaptive else "full bed"))
         if timelapse is not None:
             notes.append(f"timelapse {'on' if timelapse else 'off'}")
+        if moved:
+            notes.insert(0, "tools renumbered " + moved)
         if action == "skip":
             if notes:
                 with open(path, "w", encoding="utf-8") as f:
@@ -961,6 +1029,9 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
     if problems and (chosen is not None
                      or cfg.get("on_mismatch", "error") == "error"):
         return False, f"{label} don't match the file: " + "; ".join(problems)
+    if moved:
+        out.insert(0, f"{MARK}: tools renumbered for the IFS (T0-T3): "
+                      f"{moved}\n")
     block = [header] + out + [f"{MARK} end\n"]
     # Keep the first line first (some printers expect a header line)
     at = 1 if lines and lines[0].startswith(";") else 0
@@ -975,6 +1046,8 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                          if t in picks) or "no tool mapped"
     if chosen is not None and notes:
         maps += "; " + ", ".join(notes)
+    elif moved:
+        maps += "; tools renumbered " + moved
     return True, maps + (("; " + "; ".join(problems)) if problems else "")
 
 

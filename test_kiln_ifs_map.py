@@ -137,6 +137,60 @@ ok, msg, out = run(GCODE, {"printer_url": "http://p"},
                    slots={s: ("", c) for s, (t, c) in SLOTS.items()})
 check("untyped slots: by colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out, out)
 
+# tools above T3 without AFC (Kiln's IFS knows T0-T3 only: a T4 failed a
+# print with "IFS_SWAP CHANNEL=5" on AD5X-2): moved onto free numbers
+G6 = """; HEADER_BLOCK_START
+; HEADER_BLOCK_END
+PRINT_START BED=60 EXTRUDER=220 TOOL=4
+T4
+G1 X10
+T0
+G1 X20
+T4 ; back
+; filament used [mm] = 10.0, 0.00, 0.00, 0.00, 55.5, 0.00
+; filament_type = PLA;PLA;PLA;PLA;PETG;PLA
+; filament_colour = #FF0000;#00FF00;#0000FF;#000000;#FFFFFF;#FFFF00
+; nozzle_temperature = 220,220,220,220,240,220
+; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2
+"""
+ok, msg, out = run(G6, {"printer_url": "http://p"})
+check("T4 renumbered to free T1 and mapped",
+      ok and not any(l.startswith("T4") or "TOOL=4" in l
+                     for l in out.splitlines()) and "\nT1\n" in out
+      and "T1 ; back" in out and "TOOL=1" in out
+      and "IFS_MAP_TOOL TOOL=1 SLOT=1" in out and "T4->T1" in msg,
+      msg + "\n" + out)
+check("renumber swaps per-filament lists",
+      "; filament_type = PLA;PETG;PLA;PLA;PLA;PLA" in out
+      and "; filament_colour = #FF0000;#FFFFFF;#0000FF" in out
+      and "; filament used [mm] = 10.0, 55.5, 0.00, 0.00, 0.00, 0.00" in out
+      and "; nozzle_temperature = 220,240,220" in out, out)
+check("renumber leaves other lists alone",
+      "; printable_area = 0x0,220x0,220x220,0x220,1x1,2x2" in out, out)
+fd, p = tempfile.mkstemp(suffix=".gcode")
+with os.fdopen(fd, "w") as f:
+    f.write(out)
+k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
+          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
+again = open(p).read()
+os.unlink(p)
+check("renumbered file: second run changes no tool", again.count("\nT1\n") == 1
+      and again.count(k.MARK + " start") == 1 and "renumbered" not in again,
+      again)
+g5 = G6.replace("T0\n", "T0\nT1\nT2\nT3\n")
+ok, msg, out = run(g5, {"printer_url": "http://p"})
+check("five tools without AFC: export stops", not ok and "5 tools" in msg
+      and out == g5, msg)
+seen = {}
+ok, msg, out = run(G6, {"printer_url": "http://p", "review": "on"},
+                   review=lambda job, refresh: (seen.update(job=job),
+                                                ("apply", {"selection": {}}))[1])
+check("T4 file opens the review window", "job" in seen, msg)
+ok, msg, out = run(G6, {"printer_url": "http://p"},
+                   review=lambda job, refresh: ("skip", {}))
+check("review skip still writes the renumbered file",
+      ok and "\nT1\n" in out and "renumbered" in msg, msg + "\n" + out)
+
 # --- AFC on the printer ---------------------------------------------------
 # Moonraker answers as KILN_AFC on AD5X-2 does (AFC_lane objects, IFS unit)
 def afc_get(lanes, multi=True, extra=("AFC_hub IFS", "AFC_extruder extruder")):
