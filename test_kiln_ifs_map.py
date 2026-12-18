@@ -42,11 +42,11 @@ PRESENT = {1, 3, 4}
 
 
 def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
-        review=None):
+        review=None, count=4):
     def q(url, timeout):
         if fail:
             raise fail
-        return slots, present
+        return slots, present, count
 
     def qa(url, timeout):
         if fail:
@@ -55,7 +55,8 @@ def run(text, cfg, slots=SLOTS, present=PRESENT, fail=None, afc=None,
     fd, p = tempfile.mkstemp(suffix=".gcode")
     with os.fdopen(fd, "w") as f:
         f.write(text)
-    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review)
+    ok, msg = k.process(p, dict(k.DEFAULTS, **cfg), None, q, qa, review,
+                        lambda url, timeout: count)
     out = open(p).read()
     os.unlink(p)
     return ok, msg, out
@@ -67,14 +68,17 @@ check("used tools from usage, T and TOOL=", k.used_tools(lines) == [0, 2],
 check("filament types", k.config_list(lines, "filament_type")[2] == "PETG")
 check("family", k.family("PLA+") == "PLA" and k.family("PETG-HF") == "PETG"
       and k.family("PLA-CF") == "PLA-CF" == k.family("PLA CF")
-      and k.family("SILK") == "SILK" == k.family("PLA Silk"))
+      and k.family("SILK") == "PLA" == k.family("PLA Silk")
+      and k.family("Silk PLA+") == "PLA" and k.family("PETG Silk") == "PETG")
 check("rank", [k.material_rank("PLA", x) for x in
                ("PLA", "PLA+", "", "PETG", "PLA-CF", "SILK")]
-      == [0, 1, 2, 3, 3, 3])
-check("rank: filled and silk only match themselves",
+      == [0, 1, 2, 3, 3, 1])
+check("rank: filled only match themselves, silk is PLA",
       k.material_rank("PETG-CF", "PETG") == 3
       and k.material_rank("PLA-CF", "PLA CF") == 1
-      and k.material_rank("SILK", "PLA-SILK") == 1)
+      and k.material_rank("SILK", "PLA-SILK") == 1
+      and k.material_rank("PLA", "SILK") == 1
+      and k.material_rank("SILK", "PLA-CF") == 3)
 
 # colour over exact material within a family (AD5X-2: red PLA+, black PLA)
 RED, DARKRED, BLACK = (255, 0, 0), (212, 24, 28), (0, 0, 0)
@@ -110,7 +114,7 @@ fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(out)
 k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
-          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
+          lambda u, t: (SLOTS, PRESENT, 4), lambda u, t: None)
 again = open(p).read()
 os.unlink(p)
 check("second run: one block", again.count(k.MARK + " start") == 1
@@ -191,7 +195,7 @@ fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
     f.write(out)
 k.process(p, dict(k.DEFAULTS, printer_url="http://p"), None,
-          lambda u, t: (SLOTS, PRESENT), lambda u, t: None)
+          lambda u, t: (SLOTS, PRESENT, 4), lambda u, t: None)
 again = open(p).read()
 os.unlink(p)
 check("renumbered file: second run changes no tool", again.count("\nT1\n") == 1
@@ -549,7 +553,7 @@ kp = importlib.reload(k)
 kp.KilnIfsToolMapPackage().register_capabilities()
 cap = registered[0]()
 real_query, real_afc = kp.query_printer, kp.query_afc
-kp.query_printer = lambda url, timeout: (SLOTS, PRESENT)
+kp.query_printer = lambda url, timeout: (SLOTS, PRESENT, 4)
 kp.query_afc = lambda url, timeout: None
 fd, p = tempfile.mkstemp(suffix=".gcode")
 with os.fdopen(fd, "w") as f:
@@ -589,12 +593,111 @@ os.unlink(p)
 del sys.modules["orca"]
 kp.query_printer, kp.query_afc = real_query, real_afc
 
+# --- more than 4 slots (splitter, Kiln OS v1.3.0-rc7) ----------------------
+check("channel_count: ifs, ifs_materials, else 4",
+      k.channel_count({"ifs": {"channel_count": 8}}) == 8
+      and k.channel_count({"ifs_materials": {"channel_count": 12}}) == 12
+      and k.channel_count({"ifs": {}}) == 4
+      and k.channel_count({"ifs": {"channel_count": 40}}) == 4
+      and k.channel_count({"ifs": {"channel_count": True}}) == 4)
+
+
+def fake_urlopen(status):
+    class R:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"result": {"status": status}}).encode()
+    return lambda url, timeout=None: R()
+
+
+real_urlopen = k.urllib.request.urlopen
+k.urllib.request.urlopen = fake_urlopen({
+    "ifs_materials": {"channel_count": 8, "slots": {
+        "1": {"type": "PLA", "color": "#FF0000"},
+        "6": {"type": "PETG \nM112", "color": "#00FF00"},
+        "9": {"type": "PLA", "color": "#0000FF"}}},
+    "ifs": {"connected": True, "channel_count": 8,
+            "loaded_channels": [1, 6]}})
+try:
+    qs, qp, qn = k.query_printer("http://p", 1)
+finally:
+    k.urllib.request.urlopen = real_urlopen
+check("query: 8 slots, slot above the count dropped, control chars gone",
+      qn == 8 and set(qs) == {1, 6} and qs[6][0] == "PETG M112"
+      and qp == {1, 6}, (qs, qp, qn))
+k.urllib.request.urlopen = fake_urlopen({"ifs_materials": {"slots": {}}})
+try:
+    check("query: older Kiln OS without channel_count -> 4 slots",
+          k.query_printer("http://p", 1)[2] == 4)
+finally:
+    k.urllib.request.urlopen = real_urlopen
+check("query_count: AFC printer's IFS slot count, 4 on error",
+      k.query_count("http://p", 1, lambda u, t: {"status": {"ifs": {
+          "channel_count": 12}}}) == 12
+      and k.query_count("http://p", 1, lambda u, t: 1 / 0) == 4)
+
+G5 = """; HEADER_BLOCK_START
+PRINT_START TOOL=0
+T4
+; filament used [mm] = 10, 0, 0, 0, 20
+; filament_type = PLA;PLA;PLA;PLA;PETG
+; filament_colour = #FF0000;#000000;#000000;#000000;#00FF00
+"""
+S8 = {1: ("PLA", (250, 0, 0)), 4: ("PLA", (0, 0, 0)),
+      6: ("PETG", (0, 250, 0))}
+ok, msg, out = run(G5, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=8)
+check("8 slots: T4 stays T4 and goes to slot 6",
+      ok and "IFS_MAP_TOOL TOOL=4 SLOT=6" in out and "\nT4\n" in out
+      and "renumbered" not in out, msg + "\n" + out)
+ok, msg, out = run(G5, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=4)
+check("4 slots: the same file renumbers T4 and can't reach slot 6",
+      not ok and "PETG" in msg, msg)
+G9 = G5.replace("10, 0, 0, 0, 20", "10, 1, 1, 1, 1, 1, 1, 1, 1").replace(
+    "PLA;PLA;PLA;PLA;PETG", ";".join(["PLA"] * 9)).replace(
+    "#FF0000;#000000;#000000;#000000;#00FF00", ";".join(["#FF0000"] * 9))
+ok, msg, out = run(G9, {"printer_url": "http://p"}, slots=S8,
+                   present={1, 4, 6}, count=8)
+check("8 slots without AFC: a 9-tool file is refused with the count",
+      not ok and "T0-T7" in msg, msg)
+
+# --- printer text that would add a G-code line ------------------------------
+bad = dict(LANES)
+bad["lane1"] = lane(1, "PETG\nM112", "#FAFAFA", maps=["T0"])
+bad["lane 9\nM112"] = lane(9, "PLA", "#FF0000", unit="Turtle_1")
+bafc = k.query_afc("http://p", 1, afc_get(bad))
+check("afc query: bad lane name left out, material cleaned",
+      "lane 9\nM112" not in bafc["lanes"]
+      and bafc["slots"]["lane1"][0] == "PETG M112", bafc)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=bafc)
+check("afc: no live line from printer text",
+      ok and not any(l.startswith("M112") for l in out.splitlines()),
+      msg + "\n" + out)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=afc,
+                   review=lambda job, refresh: (
+                       "apply", {"selection": {"0": "lane3\nM112",
+                                               "2": "lane1"}}))
+check("review: a pick that isn't a lane is refused",
+      not ok and "T0: no lane picked" in msg, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=lambda job, refresh: (
+                       "apply", {"selection": {"0": "3\nM112", "2": "9"}}))
+check("review: a pick that isn't a slot is refused",
+      not ok and "T0: no slot picked" in msg and "T2: no slot picked" in msg,
+      msg)
+
 if len(sys.argv) > 1:
-    slots, present = k.query_printer(sys.argv[1], 5)
+    slots, present, count = k.query_printer(sys.argv[1], 5)
     print("printer slots:", {s: k.describe(*v) for s, v in slots.items()},
-          "with filament:", present)
+          "with filament:", present, "slot count:", count)
     ok, msg, out = run(GCODE, {"printer_url": sys.argv[1], "on_mismatch": "keep"},
-                       slots=slots, present=present)
+                       slots=slots, present=present, count=count)
     print("sample file:", msg)
     check("live printer query", ok, msg)
 

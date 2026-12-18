@@ -16,15 +16,18 @@ import it with File > Import > Import Configs.
 
 ## What it does
 
-On Kiln OS, slicer tool T0-T3 loads IFS slot 1-4 unless the file says
-otherwise. At the G-code post-processing step this plugin:
+On Kiln OS, slicer tool T*n* loads IFS slot *n*+1 unless the file says
+otherwise: T0-T3 to slots 1-4 on one IFS, and up to T15 to slot 16 with two
+to four IFS units through a splitter (Kiln OS v1.3.0-rc7 and later). At the
+G-code post-processing step this plugin:
 
 1. reads the tools the file uses and their filament type and colour;
-2. asks the printer what is in each slot (Moonraker,
-   `/printer/objects/query?ifs_materials&ifs`, read-only);
+2. asks the printer how many slots it has and what is in each (Moonraker,
+   `/printer/objects/query?ifs_materials&ifs`, read-only; an older Kiln OS
+   that doesn't report `channel_count` counts as 4 slots);
 3. picks for each tool a slot with filament and the same material (exact
-   match first, then the same family such as PLA+ for PLA; carbon- or
-   glass-filled filaments (-CF, -GF) and silk only match their own kind),
+   match first, then the same family such as PLA+ or silk for PLA; carbon-
+   or glass-filled filaments (-CF, -GF) only match their own kind),
    nearest colour first, and the tool's own slot on a tie. A same-family
    slot of a close colour beats an exact-material slot of a clearly
    different colour, so red PLA goes to red PLA+ rather than to black PLA;
@@ -46,7 +49,9 @@ filament.
 
 Slot materials come from the printer's touch screen or
 `IFS_SET_MATERIAL SLOT=n TYPE=PLA COLOR=RRGGBB`. A slot without a type is
-matched by colour alone.
+matched by colour alone. Control characters in a slot or lane material
+become spaces, and an AFC lane whose name isn't letters, digits, `_`, `.`
+or `-` is left out, so printer text can't add a G-code line to the file.
 
 ### Printers with AFC
 
@@ -70,7 +75,7 @@ SET_MAP LANE=lane1 MAP=T2
 A tool AFC doesn't have yet gets `AFC_ADD_MAPPING`. Two tools on one lane
 and new tools need `enable_multiple_mapping: True` in `[AFC]`; without it
 the export stops and says so. AFC keeps the map after the print (Kiln puts
-the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). A tool added
+the IFS lanes back to T*n* -> slot *n*+1 when the print ends). A tool added
 with `AFC_ADD_MAPPING` stays in AFC for good: AFC saves it, so the extra tool
 is still there after the print and after a restart, until you remove it with
 `AFC_REMOVE_MAPPING MAPPING=T5` (for T5). Set
@@ -97,9 +102,10 @@ The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
 older one the plugin maps without asking. If the window can't open, or hasn't
 shown after 5 minutes (it waits while OrcaSlicer's own export warnings are
 open), the plugin maps without it, as with `review` off, and the export
-message says so. A window that stays blank is closed and opened again. It works with AFC's multiple tool
-mapping and with tools above T3, which the separate "AFC tool remap" plugin
-refuses; turn that plugin off for a Kiln printer so only one of them maps.
+message says so. A window that stays blank is closed and opened again. It
+works with AFC's multiple tool mapping and with tools beyond the IFS slots,
+which the separate "AFC tool remap" plugin refuses; turn that plugin off for
+a Kiln printer so only one of them maps.
 
 ## Requirements
 
