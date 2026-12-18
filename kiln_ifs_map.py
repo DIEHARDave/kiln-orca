@@ -389,6 +389,22 @@ def request_host_access(url):
     sys.audit("urllib.Request", f"{parts.scheme}://{host}", None, {}, "GET")
 
 
+def permission_denied(e):
+    """True when e is OrcaSlicer refusing a network request the plugin has
+    no permission for yet: its audit hook raises PermissionError, which
+    urllib may wrap in a URLError (as its reason) or chain."""
+    seen = set()
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, PermissionError):
+            return True
+        reason = getattr(e, "reason", None)
+        if isinstance(reason, PermissionError):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def printer_url(cfg, ctx):
     url = (cfg.get("printer_url") or "").strip()
     if not url and ctx is not None:
@@ -878,7 +894,7 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
         request_host_access(url)
         read_printer()
     except Exception as e:
-        if "permission" in str(e).lower():
+        if permission_denied(e):
             # OrcaSlicer blocks a request that needs a new network
             # permission even when it is granted in the prompt; the next
             # export gets through. Stop, so no unmapped file goes out.

@@ -120,11 +120,20 @@ check("offline: unchanged", ok and out == GCODE, msg)
 ok, msg, out = run(GCODE, {"printer_url": "http://p", "if_offline": "error"},
                    fail=OSError("down"))
 check("offline error: stops", not ok, msg)
+DENIED = ('Plugin attempted audited operation "urllib.Request" '
+          "without permission")
 ok, msg, out = run(GCODE, {"printer_url": "http://p"},
-                   fail=RuntimeError('Plugin attempted audited operation "urllib.Request" '
-                                     "without permission: audit permission required"))
+                   fail=PermissionError(DENIED))
 check("permission prompt: export stops, file unchanged",
       not ok and "export again" in msg and out == GCODE, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=k.urllib.error.URLError(PermissionError(DENIED)))
+check("permission prompt wrapped in URLError: export stops",
+      not ok and "export again" in msg and out == GCODE, msg)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   fail=OSError("no permission to route"))
+check("other errors naming 'permission' are offline errors",
+      ok and "not reachable" in msg and out == GCODE, msg)
 ok, msg, out = run(GCODE, {})
 check("no url: unchanged", ok and out == GCODE, msg)
 
