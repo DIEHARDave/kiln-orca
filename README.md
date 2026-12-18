@@ -70,7 +70,10 @@ SET_MAP LANE=lane1 MAP=T2
 A tool AFC doesn't have yet gets `AFC_ADD_MAPPING`. Two tools on one lane
 and new tools need `enable_multiple_mapping: True` in `[AFC]`; without it
 the export stops and says so. AFC keeps the map after the print (Kiln puts
-the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). Set
+the IFS lanes back to T0-T3 -> slots 1-4 when the print ends). A tool added
+with `AFC_ADD_MAPPING` stays in AFC for good: AFC saves it, so the extra tool
+is still there after the print and after a restart, until you remove it with
+`AFC_REMOVE_MAPPING MAPPING=T5` (for T5). Set
 `use_afc` to `never` to map to the IFS slots as on a printer without AFC.
 
 ### Review window
