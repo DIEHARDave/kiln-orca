@@ -20,8 +20,9 @@ G-code post-process step (export or upload) this plugin:
 2. asks the printer's Moonraker what is in each slot
    (GET /printer/objects/query?ifs_materials&ifs);
 3. picks for each tool the slot with the same material (exact, then the
-   same family: PLA-CF ~ PLA) and the nearest colour; a same-family slot
-   of a close colour beats an exact-material slot of a different colour;
+   same family: PLA+ ~ PLA; -CF, -GF and silk only match their own kind)
+   and the nearest colour; a same-family slot of a close colour beats an
+   exact-material slot of a different colour;
 4. writes one IFS_MAP_TOOL line per used tool at the top of the file.
 
 Nothing to install on the printer: Kiln OS has IFS_MAP_TOOL and the
@@ -82,7 +83,10 @@ DEFAULTS = {
 # black ~ 575, red vs a darker red ~ 60).
 COLOR_FAR = 150
 
-FAMILY = {"SILK": "PLA", "PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
+FAMILY = {"PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
+# Fiber-filled and silk filaments match only themselves: a PLA-CF tool
+# doesn't go to plain PLA (or the other way) on a close colour.
+FILLED = ("CF", "GF")
 
 
 # --- G-code ---------------------------------------------------------------
@@ -249,9 +253,17 @@ def color_distance(a, b):
 
 
 def family(mtype):
+    """PLA+ and PLA-HF are PLA; PLA-CF stays PLA-CF (PLA CF too), any silk
+    is SILK."""
     t = (mtype or "").strip().upper()
     t = FAMILY.get(t, t)
-    return re.split(r"[-+ _]", t)[0] if t else ""
+    if not t:
+        return ""
+    parts = [x for x in re.split(r"[-+ _]", t) if x]
+    if "SILK" in parts:
+        return "SILK"
+    filled = [x for x in parts[1:] if x in FILLED]
+    return parts[0] + ("-" + filled[0] if filled else "")
 
 
 def material_rank(want, have):

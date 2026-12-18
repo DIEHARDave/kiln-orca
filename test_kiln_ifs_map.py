@@ -65,9 +65,16 @@ lines = GCODE.splitlines(True)
 check("used tools from usage, T and TOOL=", k.used_tools(lines) == [0, 2],
       k.used_tools(lines))
 check("filament types", k.config_list(lines, "filament_type")[2] == "PETG")
-check("family", k.family("PLA-CF") == "PLA" and k.family("SILK") == "PLA")
-check("rank", [k.material_rank("PLA", x) for x in ("PLA", "PLA-CF", "", "PETG")]
-      == [0, 1, 2, 3])
+check("family", k.family("PLA+") == "PLA" and k.family("PETG-HF") == "PETG"
+      and k.family("PLA-CF") == "PLA-CF" == k.family("PLA CF")
+      and k.family("SILK") == "SILK" == k.family("PLA Silk"))
+check("rank", [k.material_rank("PLA", x) for x in
+               ("PLA", "PLA+", "", "PETG", "PLA-CF", "SILK")]
+      == [0, 1, 2, 3, 3, 3])
+check("rank: filled and silk only match themselves",
+      k.material_rank("PETG-CF", "PETG") == 3
+      and k.material_rank("PLA-CF", "PLA CF") == 1
+      and k.material_rank("SILK", "PLA-SILK") == 1)
 
 # colour over exact material within a family (AD5X-2: red PLA+, black PLA)
 RED, DARKRED, BLACK = (255, 0, 0), (212, 24, 28), (0, 0, 0)
@@ -84,6 +91,14 @@ check("both far: exact material wins", pick[1][0] == 4, pick)
 pick = k.choose([1], fil, {1: ("PETG", RED), 4: ("PLA", BLACK)}, {1, 4},
                 ids=(1, 2, 3, 4))
 check("other material never wins on colour", pick[1][0] == 4, pick)
+pick = k.choose([1], {1: ("PLA-CF", RED)},
+                {1: ("PLA", DARKRED), 4: ("PLA-CF", BLACK)}, {1, 4},
+                ids=(1, 2, 3, 4))
+check("PLA-CF: exact material beats close-colour plain PLA", pick[1][0] == 4,
+      pick)
+pick = k.choose([1], fil, {1: ("PLA-CF", DARKRED), 4: ("PLA", BLACK)},
+                {1, 4}, ids=(1, 2, 3, 4))
+check("PLA: plain PLA beats close-colour PLA-CF", pick[1][0] == 4, pick)
 
 ok, msg, out = run(GCODE, {"printer_url": "http://p"})
 check("maps by material and colour", ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out

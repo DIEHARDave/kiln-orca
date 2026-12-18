@@ -23,10 +23,11 @@ otherwise. At the G-code post-processing step this plugin:
 2. asks the printer what is in each slot (Moonraker,
    `/printer/objects/query?ifs_materials&ifs`, read-only);
 3. picks for each tool a slot with filament and the same material (exact
-   match first, then the same family such as PLA-CF for PLA), nearest colour
-   first, and the tool's own slot on a tie. A same-family slot of a close
-   colour beats an exact-material slot of a clearly different colour, so red
-   PLA goes to red PLA+ rather than to black PLA;
+   match first, then the same family such as PLA+ for PLA; carbon- or
+   glass-filled filaments (-CF, -GF) and silk only match their own kind),
+   nearest colour first, and the tool's own slot on a tie. A same-family
+   slot of a close colour beats an exact-material slot of a clearly
+   different colour, so red PLA goes to red PLA+ rather than to black PLA;
 4. adds `IFS_MAP_TOOL TOOL=n SLOT=m` lines at the top of the file, with a
    comment per tool:
 
