@@ -380,14 +380,16 @@ check("review: IFS slots picked by hand",
 GOPT = GCODE.replace("PRINT_START BED=60 EXTRUDER=220 TOOL=0",
                      "PRINT_START BED=60 EXTRUDER=220 TOOL=0 ; start").replace(
     "G1 X10 Y10\n", ";LAYER_CHANGE\n;Z:0.2\nG1 X10 Y10\n;LAYER_CHANGE\n;Z:0.4\n")
+TL_ON = {"enabled": True, "mode": "layermacro"}
 ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
-                   extras={"mesh": 1, "timelapse": True},
+                   extras={"mesh": 1, "timelapse": TL_ON},
                    review=answer("apply", {"0": "lane5", "2": "lane1"},
                                  {"level": False, "timelapse": True}))
 check("options: offered with the printer's defaults",
       seen["job"]["options"] == {"level": {"value": True, "printer": 1,
                                            "mode": None},
-                                 "timelapse": {"value": False, "enabled": True}},
+                                 "timelapse": {"value": False, "enabled": True,
+                                               "mode": "layermacro"}},
       seen["job"]["options"])
 check("options: LEVEL=0 on PRINT_START, a frame per layer",
       ok and "PRINT_START BED=60 EXTRUDER=220 TOOL=0 LEVEL=0 ; start" in out
@@ -395,7 +397,7 @@ check("options: LEVEL=0 on PRINT_START, a frame per layer",
       and ";LAYER_CHANGE\nTIMELAPSE_TAKE_FRAME\n" in out
       and "bed mesh off, timelapse on" in msg, msg + "\n" + out)
 ok, msg, out2 = run(out, {"printer_url": "http://p"}, afc=afc,
-                    extras={"mesh": 1, "timelapse": True},
+                    extras={"mesh": 1, "timelapse": TL_ON},
                     review=answer("skip", None, {"level": True,
                                                  "timelapse": False}))
 check("options: file's own LEVEL= and frames are the defaults",
@@ -407,14 +409,38 @@ check("options: skip still writes them (back to the printer's default:"
       ok and "TOOL=0 ; start" in out2 and "LEVEL=" not in out2
       and "TIMELAPSE_TAKE_FRAME" not in out2
       and "SET_MAP" not in out2 and "timelapse off" in msg, msg + "\n" + out2)
+TL_OFF = {"enabled": False, "mode": "layermacro"}
 ok, msg, out = run(GOPT, {"printer_url": "http://p", "timelapse": True},
-                   afc=afc, extras={"mesh": 0, "timelapse": False},
+                   afc=afc, extras={"mesh": 0, "timelapse": TL_OFF},
                    review=answer("apply", {"0": "lane5", "2": "lane1"}))
-check("options: last timelapse choice remembered, printer setting shown",
-      seen["job"]["options"]["timelapse"] == {"value": True, "enabled": False}
+check("options: timelapse starts from the file (no frames), not a saved"
+      " choice; printer setting shown",
+      seen["job"]["options"]["timelapse"] == dict(TL_OFF, value=False)
       and seen["job"]["options"]["level"]["value"] is False
       and "TIMELAPSE_TAKE_FRAME" not in out and "LEVEL=" not in out,
       (seen["job"]["options"], out))
+GFR = GOPT.replace(";Z:0.2\n", ";Z:0.2\nTIMELAPSE_TAKE_FRAME\n")
+ok, msg, out = run(GFR, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": TL_ON},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": True, "timelapse": True}))
+check("options: untouched timelapse box keeps the file's own frames",
+      ok and seen["job"]["options"]["timelapse"]["value"] is True
+      and out.count("TIMELAPSE_TAKE_FRAME") == 1 and "timelapse" not in msg,
+      msg + "\n" + out)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": TL_ON},
+                   review=answer("skip", None, {"level": True,
+                                                "timelapse": False}))
+check("options: skip with every box untouched leaves the file unchanged",
+      ok and out == GOPT and "file unchanged" in msg, msg)
+ok, msg, out = run(GOPT, {"printer_url": "http://p"}, afc=afc,
+                   extras={"mesh": 1, "timelapse": {"enabled": True,
+                                                    "mode": "hyperlapse"}},
+                   review=answer("apply", {"0": "lane5", "2": "lane1"}))
+check("options: hyperlapse mode is passed to the window",
+      seen["job"]["options"]["timelapse"]["mode"] == "hyperlapse",
+      seen["job"]["options"])
 ok, msg, out = run(GCODE.replace("PRINT_START", "START_PRINT"),
                    {"printer_url": "http://p"}, afc=afc,
                    extras={"mesh": 1, "timelapse": None},
@@ -513,13 +539,16 @@ def extras_get(status, settings=None):
 check("extras: mesh and timelapse enabled",
       k.query_extras("http://p", 1, extras_get(
           {"gcode_macro PRINT_START": {"mesh_every_print": 0,
-                                       "adaptive_mesh": 0},
-           "gcode_macro TIMELAPSE_TAKE_FRAME": {"enable": False}},
-          {"enabled": True})) == {"mesh": 0, "adaptive": 0,
-                                  "z_mode": None, "timelapse": True})
-check("extras: no macros -> nothing offered",
+                                       "adaptive_mesh": 0}},
+          {"enabled": True, "mode": "hyperlapse"})) == {
+          "mesh": 0, "adaptive": 0, "z_mode": None,
+          "timelapse": {"enabled": True, "mode": "hyperlapse"}})
+check("extras: no macros, no timelapse settings -> nothing offered",
       k.query_extras("http://p", 1, extras_get({}))
       == {"mesh": None, "adaptive": None, "z_mode": None, "timelapse": None})
+check("extras: zmod-compat's empty TIMELAPSE_TAKE_FRAME is not a timelapse"
+      " plugin", k.query_extras("http://p", 1, extras_get(
+          {"gcode_macro TIMELAPSE_TAKE_FRAME": {}}))["timelapse"] is None)
 check("extras: KILN_Z_MODE's mode",
       k.query_extras("http://p", 1, extras_get(
           {"gcode_macro PRINT_START": {"mesh_every_print": 1},
@@ -631,9 +660,9 @@ ui = FakeUI([{"action": "ready"},
              {"action": "skip", "review_off": True,
               "options": {"timelapse": True, "level": False}}])
 res = k.review_dialog(ui, job0, None, save=off.append)
-check("dialog: \"don't show again\" and the timelapse choice are saved",
+check("dialog: \"don't show again\" saved, no timelapse choice",
       res[0] == "skip" and res[1]["options"]["level"] is False
-      and off == [{"review": "off", "timelapse": True}], (res, off))
+      and off == [{"review": "off"}], (res, off))
 ui = FakeUI([{"action": "ready"}, {"action": "cancel", "review_off": True}])
 off = []
 k.review_dialog(ui, job0, None, save=off.append)

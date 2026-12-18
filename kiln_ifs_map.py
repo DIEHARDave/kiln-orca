@@ -650,12 +650,14 @@ def query_extras(url, timeout, get=get_json):
      "adaptive": PRINT_START's adaptive_mesh (None: no PRINT_START macro),
      "z_mode": KILN_Z_MODE's mode (mesh, auto, stock or none; None on a
                Kiln without it),
-     "timelapse": None (no timelapse plugin) or Moonraker's timelapse
-                  "enabled" setting}."""
+     "timelapse": None (no timelapse plugin: Moonraker has no
+                  /machine/timelapse) or {"enabled": the timelapse
+                  "enabled" setting, "mode": "layermacro" or "hyperlapse"}}.
+    The timelapse plugin is found by its Moonraker settings, not by the
+    TIMELAPSE_TAKE_FRAME macro: Kiln's zmod-compat defines an empty one."""
     base = url.rstrip("/")
     st = get(base + "/printer/objects/query?gcode_macro%20PRINT_START"
-             "&gcode_macro%20KILN_Z_MODE"
-             "&gcode_macro%20TIMELAPSE_TAKE_FRAME", timeout)["status"]
+             "&gcode_macro%20KILN_Z_MODE", timeout)["status"]
     ps = st.get("gcode_macro PRINT_START")
     extras = {"mesh": None, "adaptive": None, "z_mode": None,
               "timelapse": None}
@@ -666,12 +668,16 @@ def query_extras(url, timeout, get=get_json):
                or "").lower()
     if mode in Z_MODES:
         extras["z_mode"] = mode
-    if st.get("gcode_macro TIMELAPSE_TAKE_FRAME") is not None:
-        try:
-            tl = get(base + "/machine/timelapse/settings", timeout)
-            extras["timelapse"] = bool(tl.get("enabled"))
-        except Exception:
-            extras["timelapse"] = False
+    try:
+        tl = get(base + "/machine/timelapse/settings", timeout)
+    except Exception as e:
+        if permission_denied(e):
+            raise
+        tl = None		# no timelapse plugin
+    if isinstance(tl, dict):
+        extras["timelapse"] = {
+            "enabled": bool(tl.get("enabled")),
+            "mode": str(tl.get("mode") or "layermacro").lower()}
     return extras
 
 
@@ -737,7 +743,9 @@ def chosen_options(opts, offered):
     if mesh and "adaptive" in offered and "adaptive" in opts:
         adaptive = pick("adaptive", int(bool(opts["adaptive"])))
     if "timelapse" in offered and "timelapse" in opts:
-        timelapse = bool(opts["timelapse"])
+        # Only a changed box: the file's own frame lines stay otherwise
+        if bool(opts["timelapse"]) != bool(offered["timelapse"]["value"]):
+            timelapse = bool(opts["timelapse"])
     if "level" in opts and "level" in offered:
         mode = offered["level"].get("mode")
         if not mesh:
@@ -955,9 +963,12 @@ function render(){
    o.adaptive.printer==null?'':'Printer default: '+
    (o.adaptive.printer?'adaptive':'full bed')));
   l.append(t,s);box.append(l);}
- if(o.timelapse)check('timelapse','Timelapse',opt.timelapse&&!o.timelapse.enabled?
+ if(o.timelapse){const hl=o.timelapse.mode==='hyperlapse';
+  check('timelapse','Timelapse',hl?'Hyperlapse mode: the printer takes '+
+  'frames on a timer and ignores these layer frames':
+  opt.timelapse&&!o.timelapse.enabled?
   'Off in the printer\u2019s timelapse settings: turn it on there once':
-  'A frame at every layer',opt.timelapse&&!o.timelapse.enabled);
+  'A frame at every layer',hl||(opt.timelapse&&!o.timelapse.enabled));}
  $('apply').disabled=busy||!ok;$('skip').disabled=busy;$('refresh').disabled=busy;
  if(!busy)$('status').textContent=ok?'Check the lanes, then Continue.':
  'Fix the marked tools first.';
@@ -1000,7 +1011,7 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
     Runs on the plugin's worker thread: the window's callbacks only queue
     messages.
     save(changes): stores plugin settings on Continue or Skip: review off
-    when "don't show again" is ticked, and the timelapse choice.
+    when "don't show again" is ticked.
     OrcaSlicer's docs warn that orca.host.ui can deadlock from a slicing
     pipeline step, so a window that never shows is given up:
     first: seconds to wait for the window to show at all (a slicing
@@ -1082,8 +1093,6 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
                 changes = {}
                 if m.get("review_off"):
                     changes["review"] = "off"
-                if "timelapse" in opts:
-                    changes["timelapse"] = bool(opts["timelapse"])
                 if changes and save is not None:
                     try:
                         save(changes)
@@ -1161,10 +1170,9 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                         "value": bool(default),
                         "printer": extras.get("adaptive")}
             if extras["timelapse"] is not None:
-                last = cfg.get("timelapse")
-                options["timelapse"] = {
-                    "value": bool(frames if last is None else last),
-                    "enabled": extras["timelapse"]}
+                # Starts from the file's own frame lines
+                options["timelapse"] = dict(extras["timelapse"],
+                                            value=bool(frames))
             state["options"] = options
     try:
         request_host_access(url)
@@ -1224,10 +1232,15 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
             opts = answer.get("options") or {}
         level, adaptive, timelapse, notes = chosen_options(
             opts, state.get("options") or {})
+        before = lines
         lines = apply_options(lines, level, timelapse, adaptive)
         if moved:
             notes.insert(0, "tools renumbered " + moved)
         if action == "skip":
+            # Written only when something changed (renumbered tools or a
+            # changed box), as without print options
+            if not moved and lines == before:
+                notes = []
             if notes:
                 with open(path, "w", encoding="utf-8") as f:
                     f.writelines(lines)
