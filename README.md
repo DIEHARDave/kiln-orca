@@ -103,7 +103,7 @@ Skip mapping):
   or `LEVEL=0` on the file's `PRINT_START` line only when your choice
   differs from that; a choice equal to it takes the file's `LEVEL=` out, so
   the Z mode decides (`LEVEL=0` would probe the bed centre, even in mode
-  `none`). Shown only when the file starts with `PRINT_START` (the Kiln
+  `none`). Left as it starts, the box changes nothing. Shown only when the file starts with `PRINT_START` (the Kiln
   profiles do).
 - **Mesh area** (next to the bed mesh box, used only while it is
   ticked): **Full bed** or **Adaptive (print area)**. It starts as the

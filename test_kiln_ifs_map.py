@@ -487,6 +487,13 @@ ok, msg, out = run(gl1, {"printer_url": "http://p"}, afc=afc,
                                  {"level": False}))
 check("z mode none: file's LEVEL=1 unticked -> LEVEL= taken out (no probe)",
       ok and "TOOL=0 ; start" in out and "LEVEL=" not in out, out)
+gl0 = GOPT.replace("TOOL=0 ; start", "TOOL=0 LEVEL=0 ; start")
+ok, msg, out = run(gl0, {"printer_url": "http://p"}, afc=afc,
+                   extras=dict(ZX, z_mode="none"),
+                   review=answer("apply", {"0": "lane5", "2": "lane1"},
+                                 {"level": False}))
+check("z mode none: file's LEVEL=0 left as it started stays",
+      ok and "TOOL=0 LEVEL=0 ; start" in out, out)
 
 
 def extras_get(status, settings=None):

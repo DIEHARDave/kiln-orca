@@ -656,18 +656,17 @@ def chosen_options(opts, offered):
     timelapse, notes) for apply_options. offered: the options the window
     showed, each with its starting "value" and the printer's default.
 
-    LEVEL= and ADAPTIVE= are written only to differ from what the printer
-    does anyway: a choice equal to the printer's default takes the file's
-    own LEVEL= / ADAPTIVE= out (so on Kiln, KILN_Z_MODE decides), and on a
-    printer whose default isn't known a choice equal to the box's starting
-    value leaves the file as it is."""
+    A box left as it started leaves the file as it is. A changed box
+    writes LEVEL= / ADAPTIVE=, unless the choice is what the printer does
+    anyway: then the file's own LEVEL= / ADAPTIVE= comes out (so on Kiln,
+    KILN_Z_MODE decides)."""
     def pick(key, value):
-        if value is None:
-            return None
         o = offered[key]
-        if o.get("printer") is not None:
-            return "" if value == int(bool(o["printer"])) else value
-        return value if value != int(bool(o["value"])) else None
+        if value is None or value == int(bool(o["value"])):
+            return None
+        if o.get("printer") is not None and value == int(bool(o["printer"])):
+            return ""
+        return value
     level = adaptive = timelapse = None
     notes = []
     mesh = None
@@ -689,7 +688,8 @@ def chosen_options(opts, offered):
         else:
             text = "on"
         notes.append("bed mesh " + text
-                     + (f" (Z mode {mode})" if level == "" and mode else ""))
+                     + (f" (Z mode {mode})" if mode and level in ("", None)
+                        else ""))
     if timelapse is not None:
         notes.append(f"timelapse {'on' if timelapse else 'off'}")
     return level, adaptive, timelapse, notes
