@@ -124,11 +124,35 @@ def used_tools(lines, tools=TOOLS):
     return sorted(t for t in used if tools is None or t in tools)
 
 
-def renumber_tools(lines, tools, keep=TOOLS):
-    """Move tools above T3 onto free numbers T0-T3, for Kiln's own IFS
-    (no AFC), which knows T0-T3 only: a T4 there fails the print with
-    'IFS_SWAP CHANNEL=5'. Returns (lines, {old: new}); ({} when nothing
-    moves). LookupError when the file uses more tools than there are.
+def first_tool(lines):
+    """The tool the file starts with: PRINT_START/START_PRINT TOOL=, else
+    the first T<n> command; None."""
+    start = re.compile(r"^\s*(?:PRINT_START|START_PRINT)\b.*\bTOOL=([0-9]+)\b",
+                       re.I)
+    tcmd = re.compile(r"^\s*T([0-9]+)\b")
+    first = None
+    for line in lines:
+        m = start.match(line)
+        if m:
+            return int(m.group(1))
+        if first is None:
+            m = tcmd.match(line)
+            if m:
+                first = int(m.group(1))
+    return first
+
+
+def renumber_tools(lines, tools, keep=TOOLS, afc=False):
+    """Move tools above T3 onto free numbers T0-T3. Kiln's own IFS (no AFC)
+    knows T0-T3 only: a T4 there fails the print with 'IFS_SWAP
+    CHANNEL=5'. Kiln's PRINT_START loads the first tool through its IFS
+    tool map (T0-T3) even when AFC runs, so a file starting on T5 stops
+    with 'IFS_SWAP CHANNEL=6' there too.
+    afc: AFC takes the tool changes, so when the file uses more tools than
+    T0-T3 has room for, the first tool moves first and the rest stay above
+    T3 for AFC.
+    Returns (lines, {old: new}); ({} when nothing moves). LookupError when
+    the tools don't fit.
 
     Rewrites the T<n> commands and PRINT_START/START_PRINT TOOL=, and
     swaps the two entries of every per-filament config list (filament_type,
@@ -137,13 +161,24 @@ def renumber_tools(lines, tools, keep=TOOLS):
     high = [t for t in tools if t not in keep]
     if not high:
         return lines, {}
-    if len(tools) > len(keep):
-        raise LookupError(
-            "the file uses %d tools (%s); without AFC the IFS takes %d "
-            "(T%d-T%d)" % (len(tools), ", ".join(f"T{t}" for t in tools),
-                           len(keep), keep[0], keep[-1]))
     free = [t for t in keep if t not in tools]
+    if len(high) > len(free):
+        if not afc:
+            raise LookupError(
+                "the file uses %d tools (%s); without AFC the IFS takes %d "
+                "(T%d-T%d)" % (len(tools), ", ".join(f"T{t}" for t in tools),
+                               len(keep), keep[0], keep[-1]))
+        first = first_tool(lines)
+        if first in high:
+            if not free:
+                raise LookupError(
+                    "the file starts with T%d and uses all of T%d-T%d: "
+                    "Kiln's PRINT_START loads the first tool from T%d-T%d "
+                    "only" % (first, keep[0], keep[-1], keep[0], keep[-1]))
+            high = [first] + [t for t in high if t != first]
     ren = dict(zip(high, free))
+    if not ren:		# AFC: T0-T3 taken, the higher tools stay for AFC
+        return lines, {}
     nfil = len(config_list(lines, "filament_colour"))
     tcmd = re.compile(r"^(\s*T)([0-9]+)\b")
     tool = re.compile(r"^(\s*(?:PRINT_START|START_PRINT)\b.*\bTOOL=)([0-9]+)\b",
@@ -820,22 +855,21 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
         if cfg.get("if_offline") == "error":
             return False, msg
         return True, msg + ", file unchanged"
-    renamed = {}
-    if state["afc"] is None:
-        # Kiln's own IFS knows T0-T3 only: move higher tools onto free
-        # numbers (file still unchanged until it is written below)
-        try:
-            lines, renamed = renumber_tools(lines, tools)
-        except LookupError as e:
-            return False, str(e)
-        if renamed:
-            tools = sorted(renamed.get(t, t) for t in tools)
-            types = config_list(lines, "filament_type")
-            colors = config_list(lines, "filament_colour")
-            filaments = {t: (types[t] if t < len(types) else "",
-                             parse_color(colors[t]) if t < len(colors)
-                             else None)
-                         for t in tools}
+    # Kiln's IFS tool map knows T0-T3 only (and PRINT_START loads the first
+    # tool through it, with AFC too): move higher tools onto free numbers
+    # (file still unchanged until it is written below)
+    try:
+        lines, renamed = renumber_tools(lines, tools,
+                                        afc=state["afc"] is not None)
+    except LookupError as e:
+        return False, str(e)
+    if renamed:
+        tools = sorted(renamed.get(t, t) for t in tools)
+        types = config_list(lines, "filament_type")
+        colors = config_list(lines, "filament_colour")
+        filaments = {t: (types[t] if t < len(types) else "",
+                         parse_color(colors[t]) if t < len(colors) else None)
+                     for t in tools}
     moved = ", ".join(f"T{a}->T{b}" for a, b in sorted(renamed.items()))
     chosen = None
     if review is not None:

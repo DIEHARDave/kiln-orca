@@ -249,11 +249,32 @@ g5 = (GCODE.replace("T2\n", "T5\n")
       .replace("PLA;PLA;PETG;PLA", "PLA;PLA;PETG;PLA;PLA;PETG")
       .replace("#000000\n", "#000000;#000000;#FFFFFF\n"))
 ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=afc)
+check("afc: T5 with a free T1 is renumbered (Kiln's IFS map knows T0-T3)",
+      ok and "T5->T1" in msg and "\nT5\n" not in out
+      and "SET_MAP LANE=lane1 MAP=T1" in out, msg + "\n" + out)
+# five tools: T0-T3 are taken, so T5 stays for AFC
+g5all = (g5.replace("T5\n", "T1\nT2\nT3\nT5\n")
+         .replace("120.5, 0, 0, 0, 0, 9", "120.5, 1, 2, 3, 0, 9"))
+ok, msg, out = run(g5all, {"printer_url": "http://p"}, afc=afc)
 check("afc: new tool -> AFC_ADD_MAPPING, no IFS line for T5",
       ok and "AFC_ADD_MAPPING LANE=lane1 MAPPING=T5" in out
-      and "IFS_MAP_TOOL TOOL=5" not in out, msg + "\n" + out)
-ok, msg, out = run(g5, {"printer_url": "http://p"}, afc=single)
+      and "IFS_MAP_TOOL TOOL=5" not in out and "renumbered" not in msg,
+      msg + "\n" + out)
+ok, msg, out = run(g5all, {"printer_url": "http://p"}, afc=single)
 check("afc: new tool without multiple mapping stops", not ok and "T5" in msg, msg)
+# a file starting on T5: the first tool has to be T0-T3
+g5first = g5all.replace("TOOL=0", "TOOL=5")
+ok, msg, out = run(g5first, {"printer_url": "http://p"}, afc=afc)
+check("afc: first tool T5 with T0-T3 all used stops",
+      not ok and "starts with T5" in msg and out == g5first, msg)
+g6 = (g5all.replace("TOOL=0", "TOOL=5").replace("T3\n", "T6\n")
+      .replace("120.5, 1, 2, 3, 0, 9", "120.5, 1, 2, 0, 0, 9, 4")
+      .replace("PLA;PLA;PETG;PLA;PLA;PETG", "PLA;PLA;PETG;PLA;PLA;PETG;PLA")
+      .replace("#000000;#000000;#FFFFFF", "#000000;#000000;#FFFFFF;#000000"))
+ok, msg, out = run(g6, {"printer_url": "http://p"}, afc=afc)
+check("afc: first tool moves onto the free T3, T6 stays for AFC",
+      ok and "T5->T3" in msg and "TOOL=3" in out
+      and "AFC_ADD_MAPPING LANE=lane4 MAPPING=T6" in out, msg + "\n" + out)
 
 # material on no lane
 ok, msg, out = run(gabs, {"printer_url": "http://p"}, afc=afc)
