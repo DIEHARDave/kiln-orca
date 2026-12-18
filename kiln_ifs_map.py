@@ -9,18 +9,21 @@
 # type = "slicing-pipeline"
 # ///
 """Kiln IFS Tool Map: an OrcaSlicer slicing-pipeline plugin for printers on
-Kiln OS (Flashforge AD5X with the IFS, 4 slots).
+Kiln OS (Flashforge AD5X with the IFS: 4 slots, or up to 16 with two to
+four IFS units through a splitter, Kiln OS v1.3.0-rc7 and later).
 
-On Kiln OS a slicer tool T0-T3 loads IFS slot 1-4 unless the file says
-otherwise with IFS_MAP_TOOL TOOL=n SLOT=m (valid for that print). At the
+On Kiln OS a slicer tool T<n> loads IFS slot n+1 (T0-T3 -> slots 1-4 on
+one IFS) unless the file says otherwise with IFS_MAP_TOOL TOOL=n SLOT=m (valid for that print). At the
 G-code post-process step (export or upload) this plugin:
 
 1. reads which tools the file uses and their filament type and colour
    (OrcaSlicer's "filament used", filament_type and filament_colour);
-2. asks the printer's Moonraker what is in each slot
-   (GET /printer/objects/query?ifs_materials&ifs);
+2. asks the printer's Moonraker how many slots there are and what is in
+   each (GET /printer/objects/query?ifs_materials&ifs; channel_count, 4
+   when an older Kiln OS doesn't report it);
 3. picks for each tool the slot with the same material (exact, then the
-   same family: PLA+ ~ PLA; -CF, -GF and silk only match their own kind)
+   same family: PLA+ and silk ~ PLA; -CF and -GF only match their own
+   kind)
    and the nearest colour; a same-family slot of a close colour beats an
    exact-material slot of a different colour;
 4. writes one IFS_MAP_TOOL line per used tool at the top of the file.
@@ -66,8 +69,10 @@ try:
 except ImportError:		# tests: a stand-in is installed before import
     orca = None
 
+# One IFS; a splitter reports more (ifs.channel_count, up to 16)
 SLOTS = (1, 2, 3, 4)
 TOOLS = (0, 1, 2, 3)
+MAX_SLOTS = 16
 MARK = "; kiln-orca"
 DEFAULTS = {
     "printer_url": "",
@@ -83,10 +88,13 @@ DEFAULTS = {
 # black ~ 575, red vs a darker red ~ 60).
 COLOR_FAR = 150
 
-FAMILY = {"PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG"}
-# Fiber-filled and silk filaments match only themselves: a PLA-CF tool
-# doesn't go to plain PLA (or the other way) on a close colour.
+FAMILY = {"PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG", "SILK": "PLA"}
+# Fiber-filled filaments match only themselves: a PLA-CF tool doesn't go to
+# plain PLA (or the other way) on a close colour. Silk is PLA (Kiln's "AD5X
+# Silk PLA" profile has filament_type PLA).
 FILLED = ("CF", "GF")
+# Lane names that may go into a G-code command (SET_MAP LANE=...)
+LANE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 # --- G-code ---------------------------------------------------------------
@@ -147,14 +155,15 @@ def first_tool(lines):
 
 
 def renumber_tools(lines, tools, keep=TOOLS, afc=False):
-    """Move tools above T3 onto free numbers T0-T3. Kiln's own IFS (no AFC)
-    knows T0-T3 only: a T4 there fails the print with 'IFS_SWAP
-    CHANNEL=5'. Kiln's PRINT_START loads the first tool through its IFS
-    tool map (T0-T3) even when AFC runs, so a file starting on T5 stops
-    with 'IFS_SWAP CHANNEL=6' there too.
+    """Move tools outside keep (the IFS's tools: T0-T3 on one IFS,
+    T0..T(n-1) with n slots through a splitter) onto free numbers in it.
+    Kiln's own IFS (no AFC) knows those tools only: on one IFS a T4 fails
+    the print with 'IFS_SWAP CHANNEL=5'. Kiln's PRINT_START loads the first
+    tool through its IFS tool map even when AFC runs, so a file starting on
+    T5 stops with 'IFS_SWAP CHANNEL=6' there too.
     afc: AFC takes the tool changes, so when the file uses more tools than
-    T0-T3 has room for, the first tool moves first and the rest stay above
-    T3 for AFC.
+    keep has room for, the first tool moves first and the rest stay outside
+    keep for AFC.
     Returns (lines, {old: new}); ({} when nothing moves). LookupError when
     the tools don't fit.
 
@@ -181,7 +190,7 @@ def renumber_tools(lines, tools, keep=TOOLS, afc=False):
                     "only" % (first, keep[0], keep[-1], keep[0], keep[-1]))
             high = [first] + [t for t in high if t != first]
     ren = dict(zip(high, free))
-    if not ren:		# AFC: T0-T3 taken, the higher tools stay for AFC
+    if not ren:		# AFC: keep all taken, the higher tools stay for AFC
         return lines, {}
     nfil = len(config_list(lines, "filament_colour"))
     tcmd = re.compile(r"^(\s*T)([0-9]+)\b")
@@ -214,6 +223,29 @@ def renumber_tools(lines, tools, keep=TOOLS, afc=False):
                     + line[m.end(2):])
         out.append(line)
     return out, ren
+
+
+def clean_text(text):
+    """Printer text for a G-code comment: control characters (a line break
+    would start a live G-code line) become spaces."""
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", " ",
+                           str(text or "")).split())
+
+
+def slot_ids(count):
+    """IFS slot numbers 1..count and the tools T0..T(count-1)."""
+    return tuple(range(1, count + 1)), tuple(range(count))
+
+
+def channel_count(st):
+    """Slots the printer's IFS has: ifs.channel_count (or
+    ifs_materials.channel_count), 4 when missing (older Kiln OS)."""
+    for obj in ("ifs", "ifs_materials"):
+        v = (st.get(obj) or {}).get("channel_count")
+        if isinstance(v, int) and not isinstance(v, bool) \
+                and 1 <= v <= MAX_SLOTS:
+            return v
+    return len(SLOTS)
 
 
 def strip_previous(lines):
@@ -253,15 +285,16 @@ def color_distance(a, b):
 
 
 def family(mtype):
-    """PLA+ and PLA-HF are PLA; PLA-CF stays PLA-CF (PLA CF too), any silk
-    is SILK."""
+    """PLA+ and PLA-HF are PLA; PLA-CF stays PLA-CF (PLA CF too); silk is
+    its base material (PLA when none is named)."""
     t = (mtype or "").strip().upper()
     t = FAMILY.get(t, t)
     if not t:
         return ""
-    parts = [x for x in re.split(r"[-+ _]", t) if x]
-    if "SILK" in parts:
-        return "SILK"
+    parts = [x for x in re.split(r"[-+ _]", t) if x and x != "SILK"]
+    if not parts:
+        return "PLA"
+    parts[0] = FAMILY.get(parts[0], parts[0])
     filled = [x for x in parts[1:] if x in FILLED]
     return parts[0] + ("-" + filled[0] if filled else "")
 
@@ -284,7 +317,7 @@ def choose(tools, filaments, slots, present, ids=SLOTS, home=None):
     filaments: tool -> (type, (r,g,b) or None) from the file
     slots: slot -> (type, (r,g,b) or None) from the printer
     present: slots with filament (None: unknown, all count)
-    ids: the slots to try, in order (IFS slots 1-4, or AFC lane names)
+    ids: the slots to try, in order (IFS slots 1-n, or AFC lane names)
     home: home(t, s) is True for the slot tool t uses unmapped; it wins a
           tie (default: T(n) -> slot n+1)
 
@@ -327,15 +360,34 @@ def query_printer(url, timeout):
     if not mats:
         raise LookupError("the printer reports no IFS (ifs_materials); "
                           "is it on Kiln OS?")
+    count = channel_count(st)
     slots = {}
     for k, v in (mats.get("slots") or {}).items():
-        slots[int(k)] = ((v or {}).get("type") or "",
-                         parse_color((v or {}).get("color")))
+        try:
+            n = int(k)
+        except ValueError:
+            continue
+        if 1 <= n <= count:
+            slots[n] = (clean_text((v or {}).get("type")),
+                        parse_color((v or {}).get("color")))
     ifs = st.get("ifs") or {}
     present = None
     if ifs.get("connected") and ifs.get("loaded_channels") is not None:
         present = set(ifs["loaded_channels"])
-    return slots, present
+    return slots, present, count
+
+
+def query_count(url, timeout, get=None):
+    """IFS slot count when AFC runs (Kiln's PRINT_START still loads the
+    first tool through the IFS tool map): 4 when it can't be read."""
+    get = get or get_json
+    try:
+        st = get(url.rstrip("/") + "/printer/objects/query?ifs", timeout)
+        return channel_count(st.get("status") or {})
+    except Exception as e:
+        if permission_denied(e):
+            raise
+        return len(SLOTS)
 
 
 def get_json(url, timeout):
@@ -359,7 +411,9 @@ def query_afc(url, timeout, get=get_json):
     if "AFC" not in objects:
         return None
     afc = get(base + "query?AFC", timeout)["status"].get("AFC") or {}
-    names = list(afc.get("lanes") or [])
+    # Lane names go into SET_MAP LANE=...: skip one that isn't a plain name
+    names = [n for n in (afc.get("lanes") or [])
+             if isinstance(n, str) and LANE_NAME.match(n)]
     if not names:
         return None
     # A lane's object is "AFC_lane laneN" or "AFC_stepper laneN"
@@ -375,14 +429,14 @@ def query_afc(url, timeout, get=get_json):
              "ifs": {}, "multi": bool(afc.get("multiple_tool_mapping"))}
     for name in names:
         ln = st.get(want.get(name, ""), {}) or {}
-        lanes["slots"][name] = (ln.get("material") or "",
+        lanes["slots"][name] = (clean_text(ln.get("material")),
                                 parse_color(ln.get("color")))
         if ln.get("load") or ln.get("tool_loaded"):
             lanes["present"].add(name)
         maps = ln.get("map") or []
         if isinstance(maps, str):
             maps = [maps]
-        lanes["maps"][name] = [m.upper() for m in maps if m]
+        lanes["maps"][name] = [str(m).upper() for m in maps if m]
         if str(ln.get("unit") or "").upper().startswith("IFS") \
                 and isinstance(ln.get("lane"), int):
             lanes["ifs"][name] = ln["lane"]
@@ -434,11 +488,12 @@ def describe(ftype, col):
     return f"{ftype or '?'} {c}"
 
 
-def manual_picks(tools, filaments, slots, chosen):
-    """tool -> (slot, rank, distance) for slots picked by hand."""
+def manual_picks(tools, filaments, slots, chosen, ids):
+    """tool -> (slot, rank, distance) for slots picked by hand; a pick that
+    isn't one of ids (the printer's slots or lanes) is dropped."""
     picks = {}
     for t in tools:
-        if t in chosen:
+        if t in chosen and chosen[t] in ids:
             s = chosen[t]
             stype, scol = slots.get(s, ("", None))
             ftype, fcol = filaments.get(t, ("", None))
@@ -455,10 +510,11 @@ def pick_note(rank, d, by_hand, unset="lane material not set"):
     return note + (" (picked by hand)" if by_hand else "")
 
 
-def afc_lines(tools, filaments, afc, cfg, chosen=None):
+def afc_lines(tools, filaments, afc, cfg, chosen=None, count=len(SLOTS)):
     """(G-code lines, problems, picks) mapping the tools to AFC lanes.
     chosen: tool -> lane picked by hand (the review window); a material
-    mismatch there is the user's call, not a problem."""
+    mismatch there is the user's call, not a problem.
+    count: the IFS's slots (Kiln's tool map has T0..T(count-1))."""
     names = afc["lanes"]
     current = {m: n for n in names for m in afc["maps"].get(n, [])}
 
@@ -468,7 +524,7 @@ def afc_lines(tools, filaments, afc, cfg, chosen=None):
         picks = choose(tools, filaments, afc["slots"], afc["present"],
                        ids=names, home=home)
     else:
-        picks = manual_picks(tools, filaments, afc["slots"], chosen)
+        picks = manual_picks(tools, filaments, afc["slots"], chosen, names)
     out, problems, taken = [], [], {}
     for t in tools:
         want = describe(*filaments[t])
@@ -501,7 +557,7 @@ def afc_lines(tools, filaments, afc, cfg, chosen=None):
         # Kiln's tool map first: KILN_AFC replays a change of it into AFC,
         # so both have to agree (an IFS_MAP_TOOL line also keeps Kiln's
         # IFS_MAP_MODE MODE=loaded off the tool for this print).
-        if lane in afc["ifs"] and t in TOOLS:
+        if lane in afc["ifs"] and t < count:
             out.append(f"IFS_MAP_TOOL TOOL={t} SLOT={afc['ifs'][lane]}\n")
         if tcmd in current:
             out.append(f"SET_MAP LANE={lane} MAP={tcmd}\n")
@@ -512,12 +568,15 @@ def afc_lines(tools, filaments, afc, cfg, chosen=None):
     return out, problems, picks
 
 
-def ifs_lines(tools, filaments, slots, present, cfg, chosen=None):
-    """(G-code lines, problems, picks) mapping T0-T3 to the IFS slots."""
+def ifs_lines(tools, filaments, slots, present, cfg, chosen=None,
+              count=len(SLOTS)):
+    """(G-code lines, problems, picks) mapping T0..T(count-1) to the IFS
+    slots 1..count."""
+    ids = slot_ids(count)[0]
     if chosen is None:
-        picks = choose(tools, filaments, slots, present)
+        picks = choose(tools, filaments, slots, present, ids=ids)
     else:
-        picks = manual_picks(tools, filaments, slots, chosen)
+        picks = manual_picks(tools, filaments, slots, chosen, ids)
     out, problems = [], []
     for t in tools:
         want = describe(*filaments[t])
@@ -735,9 +794,10 @@ def review_job(title, tools, filaments, details, state):
                       home=lambda t, s: current.get(f"T{t}") == s)
         label = str
     else:
-        ids, slots, present = SLOTS, state["slots"], state["present"]
+        ids = slot_ids(state["count"])[0]
+        slots, present = state["slots"], state["present"]
         current = {}
-        auto = choose(tools, filaments, slots, present)
+        auto = choose(tools, filaments, slots, present, ids=ids)
         label = "Slot {}".format
     grams = details["grams"]
     job = {
@@ -1040,13 +1100,14 @@ def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
 
 
 def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
-            extras_query=None):
+            extras_query=None, count_query=None):
     """Edit the G-code at path. Returns (ok, message).
     review(job, refresh) -> see review_dialog: lets the user check or
     change the picks, the bed mesh and timelapse first."""
     query = query or query_printer
     afc_query = afc_query or query_afc
     extras_query = extras_query or query_extras
+    count_query = count_query or query_count
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         lines = strip_previous(f.readlines())
     tools = used_tools(lines, None)
@@ -1069,10 +1130,10 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
         if cfg.get("use_afc", "auto") != "never":
             afc = afc_query(url, timeout)
         if afc is None:
-            slots, present = query(url, timeout)
-            state.update(afc=None, slots=slots, present=present)
+            slots, present, count = query(url, timeout)
+            state.update(afc=None, slots=slots, present=present, count=count)
         else:
-            state.update(afc=afc)
+            state.update(afc=afc, count=count_query(url, timeout))
         if review is not None:
             # Bed mesh / timelapse boxes: only what both file and printer
             # support; a failed query just leaves the boxes out.
@@ -1122,11 +1183,12 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
         if cfg.get("if_offline") == "error":
             return False, msg
         return True, msg + ", file unchanged"
-    # Kiln's IFS tool map knows T0-T3 only (and PRINT_START loads the first
-    # tool through it, with AFC too): move higher tools onto free numbers
-    # (file still unchanged until it is written below)
+    # Kiln's IFS tool map knows T0..T(slots-1) only (and PRINT_START loads
+    # the first tool through it, with AFC too): move higher tools onto free
+    # numbers (file still unchanged until it is written below)
+    keep = slot_ids(state["count"])[1]
     try:
-        lines, renamed = renumber_tools(lines, tools,
+        lines, renamed = renumber_tools(lines, tools, keep=keep,
                                         afc=state["afc"] is not None)
     except LookupError as e:
         return False, str(e)
@@ -1173,16 +1235,23 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                 "; " + ", ".join(notes) if notes else ", file unchanged")
         if action == "apply":
             conv = str if state["afc"] is not None else int
-            chosen = {int(t): conv(s) for t, s in answer["selection"].items()
-                      if s}
+            chosen = {}
+            for t, s in answer["selection"].items():
+                try:
+                    if s:
+                        chosen[int(t)] = conv(s)
+                except (TypeError, ValueError):
+                    pass	# not a slot: that tool counts as not picked
     afc = state["afc"]
     if afc is not None:
-        out, problems, picks = afc_lines(tools, filaments, afc, cfg, chosen)
+        out, problems, picks = afc_lines(tools, filaments, afc, cfg, chosen,
+                                         state["count"])
         label = "AFC lanes"
         header = f"{MARK} start (AFC lane map from {url})\n"
     else:
         out, problems, picks = ifs_lines(tools, filaments, state["slots"],
-                                         state["present"], cfg, chosen)
+                                         state["present"], cfg, chosen,
+                                         state["count"])
         label = "IFS slots"
         header = f"{MARK} start (tool map from {url})\n"
     if problems and (chosen is not None
@@ -1192,8 +1261,8 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None,
                        + (f" ({shown_note}; mapped without it)"
                           if shown_note else ""))
     if moved:
-        out.insert(0, f"{MARK}: tools renumbered for the IFS (T0-T3): "
-                      f"{moved}\n")
+        out.insert(0, f"{MARK}: tools renumbered for the IFS "
+                      f"(T{keep[0]}-T{keep[-1]}): {moved}\n")
     block = [header] + out + [f"{MARK} end\n"]
     # Keep the first line first (some printers expect a header line)
     at = 1 if lines and lines[0].startswith(";") else 0
