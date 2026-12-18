@@ -90,7 +90,10 @@ differs. Change any lane in its list; empty lanes can't be picked.
   `review` back to `off` (turn it on again in the plugin's Config).
 
 The window needs an OrcaSlicer with plugin windows (`orca.host.ui`); on an
-older one the plugin maps without asking. It works with AFC's multiple tool
+older one the plugin maps without asking. If the window can't open, or hasn't
+shown after 5 minutes (it waits while OrcaSlicer's own export warnings are
+open), the plugin maps without it, as with `review` off, and the export
+message says so. A window that stays blank is closed and opened again. It works with AFC's multiple tool
 mapping and with tools above T3, which the separate "AFC tool remap" plugin
 refuses; turn that plugin off for a Kiln printer so only one of them maps.
 

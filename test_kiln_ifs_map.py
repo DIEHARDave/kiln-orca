@@ -451,8 +451,54 @@ off = []
 k.review_dialog(ui, job0, None, save=off.append)
 check("dialog: cancel saves nothing", off == [])
 ui = FakeUI([])
-check("dialog: a window that never answers is given up",
+res = k.review_dialog(ui, job0, None, first=0.3, reopen=())
+check("dialog: a window that never shows -> map without it",
+      res[0] == "auto" and "did not open" in res[1], res)
+ui = FakeUI([{"action": "ready"}])
+check("dialog: a window that shows, then stops answering, cancels",
       k.review_dialog(ui, job0, None, stall=0.3)[0] == "cancel")
+
+
+class SeqUI(FakeUI):
+    """One script per window opened; an Exception in the list is raised
+    by create_window."""
+    def __init__(self, scripts):
+        self.scripts, self.wins = list(scripts), []
+
+    def create_window(self, **kw):
+        script = self.scripts.pop(0)
+        if isinstance(script, Exception):
+            raise script
+        self.win = FakeWin(kw["on_message"], kw["on_close"], script)
+        self.wins.append(self.win)
+        return self.win
+
+
+ui = SeqUI([[], [{"action": "ready"},
+                 {"action": "apply", "selection": {"0": "lane3"}}]])
+res = k.review_dialog(ui, job0, None, reopen=(0.3,))
+check("dialog: a blank window is closed and opened again",
+      res == ("apply", {"selection": {"0": "lane3"}}) and len(ui.wins) == 2
+      and not ui.wins[0].open, res)
+ui = SeqUI([RuntimeError("no GUI")])
+res = k.review_dialog(ui, job0, None)
+check("dialog: create_window failing -> map without it",
+      res[0] == "auto" and "no GUI" in res[1], res)
+ok, msg, out = run(GCODE, {"printer_url": "http://p"},
+                   review=lambda job, refresh: ("auto", "window gone"))
+check("review auto: mapped as with review off",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out
+      and "window gone, mapped without it" in msg, msg)
+
+
+def boom(job, refresh):
+    raise RuntimeError("deadlock guard")
+
+
+ok, msg, out = run(GCODE, {"printer_url": "http://p"}, review=boom)
+check("review raising: mapped as with review off",
+      ok and "IFS_MAP_TOOL TOOL=0 SLOT=3" in out and "deadlock guard" in msg,
+      msg)
 
 # Inside OrcaSlicer: a stand-in for the orca module (API of OrcaSlicer's
 # plugin system, src/slic3r/plugin/PythonPluginBridge.cpp)

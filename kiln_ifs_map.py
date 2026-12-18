@@ -740,33 +740,69 @@ def window_height(job, cap=900):
 
 
 def review_dialog(ui, job, refresh, cancelled=lambda: False, stall=20.,
-                  save=None):
+                  save=None, first=300., reopen=(10., 20., 40.)):
     """Show the review window; returns ("apply", {"selection": {tool:
-    lane id}}), ("skip", {"selection": None}) or ("cancel", reason). Runs on the plugin's worker thread: the
-    window's callbacks only queue messages.
+    lane id}}), ("skip", {"selection": None}), ("cancel", reason) or
+    ("auto", reason) when the window can't be shown (the caller maps
+    without it, so the export still goes out). Runs on the plugin's worker
+    thread: the window's callbacks only queue messages.
     save(changes): stores plugin settings on Continue or Skip: review off
-    when "don't show again" is ticked."""
+    when "don't show again" is ticked.
+    OrcaSlicer's docs warn that orca.host.ui can deadlock from a slicing
+    pipeline step, so a window that never shows is given up:
+    first: seconds to wait for the window to show at all (a slicing
+      warning dialog, e.g. "floating cantilever", holds the GUI at export
+      until it is answered);
+    reopen: seconds after which a window that hasn't shown is closed and
+      opened again (WebView2 sometimes leaves a new window blank);
+    stall: once shown, seconds without a heartbeat before the export is
+      cancelled."""
     messages = queue.Queue()
-    closed = threading.Event()
     beat = [time.monotonic()]
+    shown = [False]
+    start = time.monotonic()
 
     def on_message(m):
         if isinstance(m, dict) and m.get("action") in ("ready", "heartbeat"):
             beat[0] = time.monotonic()
+            shown[0] = True
             if m["action"] == "heartbeat":
                 return
         messages.put(m)
-    win = ui.create_window(
-        html=REVIEW_HTML, title="Kiln tool map", width=600,
-        height=window_height(job),
-        style=ui.WINDOW_MODAL, on_message=on_message, on_close=closed.set)
+
+    def open_window():
+        # Per window: closing a blank one on purpose is not a cancel
+        closed = threading.Event()
+        w = ui.create_window(
+            html=REVIEW_HTML, title="Kiln tool map", width=600,
+            height=window_height(job), style=ui.WINDOW_MODAL,
+            on_message=on_message, on_close=closed.set)
+        return w, closed, time.monotonic()
+    try:
+        win, closed, opened = open_window()
+    except Exception as e:
+        return "auto", f"the review window could not open ({e})"
+    delays = list(reopen)
     try:
         while True:
             if closed.is_set() or not win.is_open():
                 return "cancel", "review window closed"
             if cancelled():
                 return "cancel", "export cancelled"
-            if time.monotonic() - beat[0] > stall:
+            now = time.monotonic()
+            if not shown[0]:
+                if now - start > first:
+                    return "auto", "the review window did not open"
+                if delays and now - opened > delays[0]:
+                    delays.pop(0)
+                    win.close()
+                    try:
+                        win, closed, opened = open_window()
+                    except Exception as e:
+                        return "auto", ("the review window could not open "
+                                        f"({e})")
+                    continue
+            elif now - beat[0] > stall:
                 return "cancel", "the review window stopped responding"
             try:
                 m = messages.get(timeout=0.15)
@@ -871,7 +907,7 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
                          parse_color(colors[t]) if t < len(colors) else None)
                      for t in tools}
     moved = ", ".join(f"T{a}->T{b}" for a, b in sorted(renamed.items()))
-    chosen = None
+    chosen, shown_note = None, None
     if review is not None:
         details = gcode_details(lines)
         title = os.path.basename(getattr(ctx, "output_name", "") or path)
@@ -880,9 +916,15 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
         def refresh():
             read_printer()
             return review_job(title, tools, filaments, details, state)
-        action, answer = review(review_job(title, tools, filaments, details,
-                                           state), refresh)
-        if action not in ("apply", "skip"):
+        try:
+            action, answer = review(review_job(title, tools, filaments,
+                                               details, state), refresh)
+        except Exception as e:
+            action, answer = "auto", f"review window failed ({e})"
+        if action == "auto":
+            # No window: map as with review off, so the export goes out
+            shown_note = answer
+        elif action not in ("apply", "skip"):
             return False, answer or "cancelled in the review window"
         if action == "skip":
             if moved:
@@ -890,9 +932,10 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
                     f.writelines(lines)
             return True, "mapping skipped in the review window" + (
                 "; tools renumbered " + moved if moved else ", file unchanged")
-        conv = str if state["afc"] is not None else int
-        chosen = {int(t): conv(s) for t, s in answer["selection"].items()
-                  if s}
+        if action == "apply":
+            conv = str if state["afc"] is not None else int
+            chosen = {int(t): conv(s) for t, s in answer["selection"].items()
+                      if s}
     afc = state["afc"]
     if afc is not None:
         out, problems, picks = afc_lines(tools, filaments, afc, cfg, chosen)
@@ -905,7 +948,10 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
         header = f"{MARK} start (tool map from {url})\n"
     if problems and (chosen is not None
                      or cfg.get("on_mismatch", "error") == "error"):
-        return False, f"{label} don't match the file: " + "; ".join(problems)
+        return False, (f"{label} don't match the file: "
+                       + "; ".join(problems)
+                       + (f" ({shown_note}; mapped without it)"
+                          if shown_note else ""))
     if moved:
         out.insert(0, f"{MARK}: tools renumbered for the IFS (T0-T3): "
                       f"{moved}\n")
@@ -923,6 +969,8 @@ def process(path, cfg, ctx=None, query=None, afc_query=None, review=None):
                          if t in picks) or "no tool mapped"
     if moved:
         maps += "; tools renumbered " + moved
+    if shown_note:
+        maps += f"; {shown_note}, mapped without it"
     return True, maps + (("; " + "; ".join(problems)) if problems else "")
 
 
