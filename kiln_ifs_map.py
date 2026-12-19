@@ -94,7 +94,7 @@ FAMILY = {"PLA+": "PLA", "PLA-S": "PLA", "PETG-HF": "PETG", "SILK": "PLA"}
 # Silk PLA" profile has filament_type PLA).
 FILLED = ("CF", "GF")
 # Lane names that may go into a G-code command (SET_MAP LANE=...)
-LANE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
+LANE_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 # --- G-code ---------------------------------------------------------------
@@ -413,7 +413,7 @@ def query_afc(url, timeout, get=get_json):
     afc = get(base + "query?AFC", timeout)["status"].get("AFC") or {}
     # Lane names go into SET_MAP LANE=...: skip one that isn't a plain name
     names = [n for n in (afc.get("lanes") or [])
-             if isinstance(n, str) and LANE_NAME.match(n)]
+             if isinstance(n, str) and LANE_NAME.fullmatch(n)]
     if not names:
         return None
     # A lane's object is "AFC_lane laneN" or "AFC_stepper laneN"

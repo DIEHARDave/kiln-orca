@@ -671,9 +671,11 @@ check("8 slots without AFC: a 9-tool file is refused with the count",
 bad = dict(LANES)
 bad["lane1"] = lane(1, "PETG\nM112", "#FAFAFA", maps=["T0"])
 bad["lane 9\nM112"] = lane(9, "PLA", "#FF0000", unit="Turtle_1")
+# "$" also matches before a final line break: the name must match whole
+bad["lane1\n"] = lane(1, "PLA", "#FF0000", unit="Turtle_1")
 bafc = k.query_afc("http://p", 1, afc_get(bad))
 check("afc query: bad lane name left out, material cleaned",
-      "lane 9\nM112" not in bafc["lanes"]
+      "lane 9\nM112" not in bafc["lanes"] and "lane1\n" not in bafc["lanes"]
       and bafc["slots"]["lane1"][0] == "PETG M112", bafc)
 ok, msg, out = run(GCODE, {"printer_url": "http://p"}, afc=bafc)
 check("afc: no live line from printer text",
